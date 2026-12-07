@@ -3,6 +3,7 @@ import io
 import re
 import json
 import time
+import zipfile
 import httplib2
 import pandas as pd
 import base64
@@ -17,9 +18,13 @@ from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 AMAZON_SOURCE_ID = "104ARgCkdAfalJQLO1_vIwAVmGwR-Yqul"
 AMAZON_DEST_ID = "1HvxOOvh8kwMO1qHS1Vg5mI1sB2VlAA3g"
 
-# 2. PRICING AUTOMATION (New)
+# 2. PRICING AUTOMATION
 PRICING_SOURCE_ID = "1OLCSaeQTiBUKapL3_y-phslrmPDjULAy"
 PRICING_DEST_ID = "1t1Rh5K3eLMh54xesHLNlIGIGmxEc36os"
+
+# 3. ALL LISTING REPORT AUTOMATION (New)
+LISTING_SOURCE_ID = "107U0aO9PbC-17Ni3qAJWEnxXmrVqa9vX"
+LISTING_DEST_ID = "1_-EPg5_Pmqt7ZmYQf5El_0RowuKTKNj-"
 
 SCOPES = ['https://www.googleapis.com/auth/drive']
 
@@ -70,19 +75,21 @@ def execute_resumable(request, max_attempts=6):
             time.sleep(wait)
     return response
 
-def get_latest_file(service, folder_id, is_pricing=False, specific_file_name=None):
+def get_latest_file(service, folder_id, file_type="amazon", specific_file_name=None):
     """
-    If specific_file_name is provided (by Apps Script), it fetches exactly that file.
-    Otherwise, it fetches the absolute newest file in the given folder.
+    Fetches the specific file requested by Apps Script, or the newest matching file in the folder.
+    file_type options: 'amazon' (.xlsb), 'pricing' (.xlsb/.xlsx/GSheet), 'listing' (.zip)
     """
-    if is_pricing:
+    if file_type == "pricing":
         query = f"'{folder_id}' in parents and (name contains '.xlsb' or name contains '.xlsx' or mimeType='application/vnd.google-apps.spreadsheet') and trashed=false"
+    elif file_type == "listing":
+        query = f"'{folder_id}' in parents and name contains '.zip' and trashed=false"
     else:
         query = f"'{folder_id}' in parents and name contains '.xlsb' and trashed=false"
         
-    # If Apps Script triggered this with a specific file, look for it exactly
     if specific_file_name:
-        query += f" and name = '{specific_file_name}'"
+        safe_name = specific_file_name.replace("'", "\\'")
+        query += f" and name = '{safe_name}'"
         print(f"🔍 Looking for specific file: {specific_file_name}")
         
     results = service.files().list(
@@ -153,7 +160,7 @@ def process_amazon_automation(service, specific_file_name=None):
     print("🛒 RUNNING AUTOMATION 1: AMAZON ORDER DATA")
     print("="*50)
     
-    latest_file = get_latest_file(service, AMAZON_SOURCE_ID, is_pricing=False, specific_file_name=specific_file_name)
+    latest_file = get_latest_file(service, AMAZON_SOURCE_ID, file_type="amazon", specific_file_name=specific_file_name)
     if not latest_file:
         print("❌ No matching .xlsb files found in Amazon Source folder.")
         return
@@ -225,7 +232,7 @@ def process_pricing_automation(service, specific_file_name=None):
     print("🏷️ RUNNING AUTOMATION 2: PRICING TEAM DATA")
     print("="*50)
     
-    latest_file = get_latest_file(service, PRICING_SOURCE_ID, is_pricing=True, specific_file_name=specific_file_name)
+    latest_file = get_latest_file(service, PRICING_SOURCE_ID, file_type="pricing", specific_file_name=specific_file_name)
     if not latest_file:
         print("❌ No matching spreadsheet files found in Pricing Source folder (AE Export).")
         return
@@ -296,29 +303,130 @@ def process_pricing_automation(service, specific_file_name=None):
 
 
 # ==========================================
+# AUTOMATION 3: ALL LISTING REPORT (ZIP)
+# ==========================================
+def extract_sku_qty_from_df(df):
+    """Helper to safely extract seller-sku and quantity regardless of casing/whitespace."""
+    actual_cols = {str(c).strip().lower(): c for c in df.columns}
+    out_df = pd.DataFrame()
+    
+    for req_col in ["seller-sku", "quantity"]:
+        if req_col in actual_cols:
+            out_df[req_col] = df[actual_cols[req_col]]
+        else:
+            raise KeyError(f"Missing required column '{req_col}'. Found columns: {list(df.columns)}")
+            
+    out_df = out_df.dropna(subset=["seller-sku"])
+    return out_df
+
+def process_listing_automation(service, specific_file_name=None):
+    print("\n" + "="*50)
+    print("📦 RUNNING AUTOMATION 3: ALL LISTING REPORT (ZIP)")
+    print("="*50)
+    
+    latest_file = get_latest_file(service, LISTING_SOURCE_ID, file_type="listing", specific_file_name=specific_file_name)
+    if not latest_file:
+        print("❌ No matching .zip files found in All Listing Source folder.")
+        return
+
+    file_id = latest_file['id']
+    original_name = latest_file['name']
+    print(f"✅ Processing ZIP file: {original_name}")
+
+    print("Downloading ZIP file...")
+    request = service.files().get_media(fileId=file_id, supportsAllDrives=True)
+    fh = io.BytesIO()
+    downloader = MediaIoBaseDownload(fh, request, chunksize=16 * 1024 * 1024)
+    done = False
+    while done is False:
+        status, done = downloader.next_chunk()
+        if status:
+            print(f"   Download progress: {int(status.progress() * 100)}%")
+    fh.seek(0)
+
+    merged_dfs = []
+
+    try:
+        with zipfile.ZipFile(fh, 'r') as z:
+            valid_files = [
+                f for f in z.namelist() 
+                if not f.startswith('__MACOSX') and not f.endswith('/') and not os.path.basename(f).startswith('.')
+            ]
+            print(f"📂 Files found inside ZIP: {valid_files}")
+
+            for inner_name in valid_files:
+                lower_name = inner_name.lower()
+                with z.open(inner_name) as inner_file:
+                    if lower_name.endswith(('.xlsx', '.xls', '.xlsb')):
+                        excel_bytes = io.BytesIO(inner_file.read())
+                        sheets_dict = pd.read_excel(excel_bytes, sheet_name=None, engine='calamine')
+                        for sheet_name, sheet_df in sheets_dict.items():
+                            print(f"   📄 Reading Excel '{inner_name}' -> Sheet '{sheet_name}' ({len(sheet_df)} rows)")
+                            merged_dfs.append(extract_sku_qty_from_df(sheet_df))
+                            
+                    elif lower_name.endswith(('.txt', '.tsv', '.csv')):
+                        raw_bytes = inner_file.read()
+                        sep = '\t' if lower_name.endswith(('.txt', '.tsv')) else ','
+                        df = pd.read_csv(io.BytesIO(raw_bytes), sep=sep, low_memory=False)
+                        print(f"   📄 Reading Text/CSV '{inner_name}' ({len(df)} rows)")
+                        merged_dfs.append(extract_sku_qty_from_df(df))
+
+    except Exception as e:
+        print(f"❌ Error extracting/parsing ZIP contents: {e}")
+        return
+
+    if not merged_dfs:
+        print("❌ No valid data extracted from the ZIP archive.")
+        return
+
+    final_df = pd.concat(merged_dfs, ignore_index=True)
+    final_df['quantity'] = pd.to_numeric(final_df['quantity'], errors='coerce').fillna(0).astype(int)
+    
+    print(f"✅ Merged data! Total rows: {len(final_df)}, Columns: {list(final_df.columns)}")
+
+    csv_buffer = io.StringIO()
+    final_df.to_csv(csv_buffer, index=False)
+    csv_bytes = csv_buffer.getvalue().encode('utf-8')
+
+    # Extract timestamp portion from "All+Listings+Report_12-07-2026 0215AM EST.zip"
+    base_name = re.sub(r'\.zip$', '', original_name, flags=re.IGNORECASE)
+    date_part = re.sub(r'^All[\+\s_]Listings[\+\s_]Report_', '', base_name, flags=re.IGNORECASE)
+    new_name = f"Active_Listings_Report_US_{date_part}.csv"
+    
+    print(f"📁 Target file name: {new_name}")
+
+    handle_upload(service, LISTING_DEST_ID, new_name, csv_bytes)
+
+
+# ==========================================
 # MAIN EXECUTION
 # ==========================================
-SCRIPT_VERSION = "v20-targeted-execution"
+SCRIPT_VERSION = "v23-complete-targeted-listing"
 
 if __name__ == "__main__":
     print(f"Script version: {SCRIPT_VERSION}")
     service = get_drive_service()
     
-    # 1. Check if GitHub sent us a specific file to process
-    target_file = os.environ.get("INPUT_FILE_NAME")
-    target_folder_id = os.environ.get("INPUT_FOLDER_ID")
+    # 1. Check if GitHub sent a specific folder and/or file to process
+    target_file = os.environ.get("INPUT_FILE_NAME", "").strip()
+    target_folder_id = os.environ.get("INPUT_FOLDER_ID", "").strip()
     
-    if target_file and target_folder_id:
-        print(f"🚀 Triggered by Apps Script for specific file: {target_file}")
+    if target_folder_id:
+        print(f"🚀 Triggered for folder ID: {target_folder_id} (File: {target_file or 'Latest'})")
+        specific_file = target_file if target_file else None
+        
         if target_folder_id == AMAZON_SOURCE_ID:
-            process_amazon_automation(service, specific_file_name=target_file)
+            process_amazon_automation(service, specific_file_name=specific_file)
         elif target_folder_id == PRICING_SOURCE_ID:
-            process_pricing_automation(service, specific_file_name=target_file)
+            process_pricing_automation(service, specific_file_name=specific_file)
+        elif target_folder_id == LISTING_SOURCE_ID:
+            process_listing_automation(service, specific_file_name=specific_file)
         else:
             print(f"⚠️ Unknown folder ID received: {target_folder_id}")
     else:
-        print("⏰ Triggered by schedule (or manual run without inputs). Running default latest-file checks...")
+        print("⏰ Triggered without folder ID. Running all default latest-file checks...")
         process_amazon_automation(service)
         process_pricing_automation(service)
+        process_listing_automation(service)
         
     print("\n✅ All automations finished successfully!")
