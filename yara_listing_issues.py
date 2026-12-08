@@ -125,54 +125,83 @@ def run_yara_listing_issues():
 
         # 1. Navigate to tool URL (will redirect to login if unauthenticated)
         print(f"🌐 Opening {TOOL_URL}...")
-        page.goto(TOOL_URL, wait_until="networkidle", timeout=60000)
+        page.goto(TOOL_URL, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(2000)
 
         # 2. Handle Login if redirected to login screen
-        if "login" in page.url.lower() or page.locator("input[type='password']").count() > 0:
-            print("🔐 Login screen detected. Signing in...")
-            email_input = page.locator("input[type='email'], input[name='email'], input[placeholder*='Email' i]").first
+        if page.locator("input[type='password']").count() > 0:
+            print(f"🔐 Login screen detected ({page.url}). Signing in...")
+            email_input = page.locator("input[type='email'], input[name='email'], input[type='text']").first
             pass_input = page.locator("input[type='password']").first
 
             email_input.fill(email)
             pass_input.fill(password)
 
-            submit_login = page.locator("button[type='submit'], button:has-text('Sign In'), button:has-text('Login')").first
+            submit_login = page.locator("button[type='submit'], button:has-text('Sign In'), button:has-text('Login'), button:has-text('Log in')").first
             submit_login.click()
-            page.wait_for_load_state("networkidle", timeout=60000)
 
-            # Ensure we land on the Listing Issues V2 tool page
-            if "/tools/listing-issues-v2" not in page.url:
-                page.goto(TOOL_URL, wait_until="networkidle", timeout=60000)
+            # Wait until password field disappears (login completed)
+            page.locator("input[type='password']").wait_for(state="detached", timeout=30000)
+            page.wait_for_timeout(1500)
+            print(f"✅ Signed in! Redirected to: {page.url}")
 
-        print("✅ Logged in and on Listing Issues V2 page.")
+        # Navigate explicitly to Listing Issues V2 after login
+        if "/tools/listing-issues-v2" not in page.url:
+            print(f"➡️ Navigating to {TOOL_URL}...")
+            page.goto(TOOL_URL, wait_until="domcontentloaded", timeout=60000)
 
-        # 3. Fill Import Name
+        # Wait for the tool heading to finish rendering
+        page.get_by_text("Listing Issues V2").first.wait_for(state="visible", timeout=30000)
+        page.wait_for_timeout(1000)
+        print(f"✅ Listing Issues V2 form loaded ({page.url}).")
+
+        # Diagnostic print of visible inputs on the page
+        all_inputs = page.locator("input:visible")
+        print(f"🔎 Found {all_inputs.count()} visible inputs on form.")
+
+        # 3. Fill Import Name (match by placeholder, label, or first visible text input)
         print(f"✍️ Filling Import Name: '{IMPORT_NAME}'")
-        import_input = page.locator("input[placeholder*='Import Name' i], input[name*='name' i]").first
+        import_input = page.locator(
+            "input[placeholder*='Import' i], "
+            "label:has-text('Enter Import Name') + input, "
+            "div:has(> label:has-text('Enter Import Name')) input"
+        ).first
+
+        if import_input.count() == 0:
+            # Fallback to the first visible text input on the form
+            import_input = page.locator("input[type='text']:visible, input:not([type]):visible").first
+
         import_input.fill(IMPORT_NAME)
 
         # 4. Set Start Date and End Date
-        # Handles both standard text inputs (MM/DD/YYYY) and native HTML5 date inputs (YYYY-MM-DD)
-        date_inputs = page.locator("input[type='date'], input[placeholder*='/' i], input[value*='/']")
-        if date_inputs.count() >= 2:
-            start_el = date_inputs.nth(0)
-            end_el = date_inputs.nth(1)
+        start_el = page.locator(
+            "div:has(> label:has-text('Start Date')) input, "
+            "label:has-text('Start Date') + input"
+        ).first
+        end_el = page.locator(
+            "div:has(> label:has-text('End Date')) input, "
+            "label:has-text('End Date') + input"
+        ).first
 
-            start_type = start_el.get_attribute("type") or "text"
-            if start_type == "date":
-                start_el.fill("2026-01-01")
-                end_el.fill(today_pht.strftime("%Y-%m-%d"))
-            else:
-                start_el.click()
-                start_el.fill("")
-                start_el.type(START_DATE, delay=30)
+        if start_el.count() == 0 or end_el.count() == 0:
+            # Fallback: date inputs are the 2nd and 3rd visible inputs after Import Name
+            date_inputs = page.locator("input[type='date']:visible, input[type='text']:visible")
+            start_el = date_inputs.nth(1)
+            end_el = date_inputs.nth(2)
 
-                end_el.click()
-                end_el.fill("")
-                end_el.type(end_date_str, delay=30)
-            print(f"✅ Set Start Date ({START_DATE}) and End Date ({end_date_str}).")
+        start_type = start_el.get_attribute("type") or "text"
+        if start_type == "date":
+            start_el.fill("2026-01-01")
+            end_el.fill(today_pht.strftime("%Y-%m-%d"))
         else:
-            print("⚠️ Warning: Could not locate 2 date inputs automatically; verify page layout.")
+            start_el.click()
+            start_el.press("Control+a")
+            start_el.type(START_DATE, delay=30)
+
+            end_el.click()
+            end_el.press("Control+a")
+            end_el.type(end_date_str, delay=30)
+        print(f"✅ Set Start Date ({START_DATE}) and End Date ({end_date_str}).")
 
         # 5. Check all 9 issue checkboxes
         checkboxes = page.locator("input[type='checkbox']")
@@ -191,7 +220,8 @@ def run_yara_listing_issues():
 
         # 7. Go to Downloads page and poll until the newest 'listing-issues-v2' batch completes
         print(f"📥 Navigating to Downloads page: {DOWNLOADS_URL}")
-        page.goto(DOWNLOADS_URL, wait_until="networkidle", timeout=60000)
+        page.goto(DOWNLOADS_URL, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(2000)
 
         max_wait_seconds = 900  # Wait up to 15 minutes for large date ranges
         poll_interval = 15
@@ -200,14 +230,12 @@ def run_yara_listing_issues():
         original_filename = None
 
         while elapsed < max_wait_seconds:
-            # Find the top-most row matching 'listing-issues-v2'
             target_row = page.locator("tr:has-text('listing-issues-v2')").first
 
             if target_row.count() > 0:
                 row_text = target_row.inner_text()
                 if "Completed" in row_text:
                     print(f"✅ Batch status is Completed! (Waited {elapsed}s)")
-                    # Click the first button in the Actions column (the Download icon)
                     download_btn = target_row.locator("td:last-child button, td:last-child a").first
 
                     with page.expect_download(timeout=120000) as download_info:
@@ -228,7 +256,8 @@ def run_yara_listing_issues():
 
             time.sleep(poll_interval)
             elapsed += poll_interval
-            page.reload(wait_until="networkidle", timeout=60000)
+            page.reload(wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(2000)
 
         browser.close()
 
@@ -237,7 +266,6 @@ def run_yara_listing_issues():
 
         # 8. Upload to Google Drive
         drive_service = get_drive_service()
-        # Preserve original extension (.csv or .xlsx) and include today's date
         ext = os.path.splitext(original_filename)[1] or ".csv"
         final_drive_name = f"Listing Issues ({date_tag}){ext}"
         upload_to_drive(drive_service, downloaded_path, final_drive_name)
