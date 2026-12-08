@@ -1,6 +1,5 @@
 import os
 import io
-import re
 import time
 import base64
 import pickle
@@ -57,54 +56,21 @@ def execute_resumable(request, max_attempts=6):
     return response
 
 
-def upload_incremental_to_drive(service, file_path, date_tag, ext):
+def upload_to_drive(service, file_path, upload_name):
     """
-    Uploads 'Listing Issues (YYYY-MM-DD).ext' to DEST_FOLDER_ID.
-    If a file for the same date already exists, keeps it and increments:
-    'Listing Issues 1 (YYYY-MM-DD).ext', 'Listing Issues 2 (YYYY-MM-DD).ext', etc.
+    Uploads the file using its exact original YARA filename to DEST_FOLDER_ID.
     Never deletes or trashes existing files.
     """
-    print(f"Checking Google Drive folder ({DEST_FOLDER_ID}) for existing same-date files...")
-    dest_results = service.files().list(
-        q=f"'{DEST_FOLDER_ID}' in parents and trashed=false",
-        fields="files(id, name)",
-        supportsAllDrives=True,
-        includeItemsFromAllDrives=True
-    ).execute()
-    existing_files = dest_results.get('files', [])
-
-    same_day_pattern = re.compile(
-        rf"^Listing Issues(?:\s+(\d+))?\s+\({re.escape(date_tag)}\){re.escape(ext)}$",
-        re.IGNORECASE
-    )
-
-    has_base_file = False
-    max_num = 0
-
-    for f in existing_files:
-        match = same_day_pattern.match(f['name'])
-        if match:
-            num_str = match.group(1)
-            if num_str is None:
-                has_base_file = True
-            else:
-                max_num = max(max_num, int(num_str))
-
-    if not has_base_file and max_num == 0:
-        upload_name = f"Listing Issues ({date_tag}){ext}"
-    else:
-        upload_name = f"Listing Issues {max_num + 1} ({date_tag}){ext}"
-
     print(f"📁 Target Drive file name: {upload_name}")
 
     with open(file_path, "rb") as f:
         file_bytes = f.read()
 
     # Normalize CSV line endings to Windows CRLF (\r\n) for Excel VBA macro compatibility
-    if ext.lower() == ".csv":
+    if upload_name.lower().endswith(".csv"):
         file_bytes = file_bytes.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
 
-    mimetype = "text/csv" if ext.lower() == ".csv" else "application/octet-stream"
+    mimetype = "text/csv" if upload_name.lower().endswith(".csv") else "application/octet-stream"
     media = MediaIoBaseUpload(
         io.BytesIO(file_bytes),
         mimetype=mimetype,
@@ -130,7 +96,6 @@ def run_yara_listing_issues():
 
     today_pht = datetime.now(PHT)
     end_date_str = today_pht.strftime("%m/%d/%Y")
-    date_tag = today_pht.strftime("%Y-%m-%d")
 
     print(f"📅 Date Range: {START_DATE} -> {end_date_str} (PHT)")
 
@@ -249,7 +214,6 @@ def run_yara_listing_issues():
                     print(f"✅ Batch status is Completed! (Waited {elapsed}s)")
 
                     actions_cell = target_row.locator("td").last
-                    # Click the first icon/button inside the Actions column (Download icon)
                     download_btn = actions_cell.locator("button, a, [role='button'], svg").first
 
                     with page.expect_download(timeout=120000) as download_info:
@@ -278,10 +242,9 @@ def run_yara_listing_issues():
         if not downloaded_path or not os.path.exists(downloaded_path):
             raise TimeoutError("❌ Timed out waiting for YARA Listing Issues batch to complete.")
 
-        # 8. Upload to Google Drive with same-day incremental naming & CRLF line endings
+        # 8. Upload to Google Drive using the exact filename downloaded from YARA
         drive_service = get_drive_service()
-        ext = os.path.splitext(original_filename)[1] or ".csv"
-        upload_incremental_to_drive(drive_service, downloaded_path, date_tag, ext)
+        upload_to_drive(drive_service, downloaded_path, original_filename)
 
 
 if __name__ == "__main__":
