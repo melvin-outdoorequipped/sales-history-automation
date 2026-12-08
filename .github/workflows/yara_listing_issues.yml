@@ -2,8 +2,8 @@ name: YARA Daily Listing Issues
 
 on:
   schedule:
-    # Runs every 3 hours 24/7 at :15 past the hour (8 runs/day, fits private repo 2,000-min limit)
-    - cron: '15 */3 * * *'
+    # Runs every 2 hours 24/7 at :15 past the hour (unlimited minutes on public repo)
+    - cron: '15 */2 * * *'
   workflow_dispatch:
 
 concurrency:
