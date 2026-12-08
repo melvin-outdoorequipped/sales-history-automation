@@ -18,7 +18,6 @@ DOWNLOADS_URL = f"{YARA_BASE_URL}/downloads?page=1&filter=&category=&status="
 DEST_FOLDER_ID = "1RfR0S9UXA1wYlYaL-JElKsDwG9P8CYSm"
 IMPORT_NAME = "Listing Issues"
 START_DATE = "01/01/2026"  # MM/DD/YYYY
-COOLDOWN_HOURS = 2.0       # Minimum hours after the last file drop before running again
 
 # Philippines Timezone (UTC+8)
 PHT = timezone(timedelta(hours=8))
@@ -37,50 +36,6 @@ def get_drive_service():
             creds.refresh(Request())
 
     return build('drive', 'v3', credentials=creds)
-
-
-def should_run_now(service):
-    """
-    Checks the newest file in DEST_FOLDER_ID.
-    Returns True if >= COOLDOWN_HOURS have passed since the last drop (or if triggered manually).
-    """
-    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
-    if event_name == "workflow_dispatch":
-        print("🚀 Manual workflow_dispatch detected — bypassing 2-hour cooldown check.")
-        return True
-
-    results = service.files().list(
-        q=f"'{DEST_FOLDER_ID}' in parents and trashed=false",
-        orderBy="createdTime desc",
-        pageSize=1,
-        fields="files(id, name, createdTime)",
-        supportsAllDrives=True,
-        includeItemsFromAllDrives=True
-    ).execute()
-
-    files = results.get("files", [])
-    if not files:
-        print("📂 Destination folder is empty — proceeding with first run.")
-        return True
-
-    latest = files[0]
-    created_str = latest["createdTime"]  # ISO 8601 UTC e.g. '2026-12-08T11:15:30.000Z'
-    last_drop_utc = datetime.fromisoformat(created_str.replace("Z", "+00:00"))
-    now_utc = datetime.now(timezone.utc)
-
-    elapsed_hours = (now_utc - last_drop_utc).total_seconds() / 3600.0
-    last_drop_pht = last_drop_utc.astimezone(PHT).strftime("%Y-%m-%d %I:%M:%S %p PHT")
-
-    print(f"🕒 Latest file: '{latest['name']}' dropped at {last_drop_pht}")
-    print(f"⏱️ Time elapsed since last drop: {elapsed_hours:.2f} hours (Required: {COOLDOWN_HOURS:.2f} hours)")
-
-    if elapsed_hours >= COOLDOWN_HOURS:
-        print("✅ 2 hours have passed since the last drop — starting YARA run!")
-        return True
-    else:
-        remaining_mins = int((COOLDOWN_HOURS - elapsed_hours) * 60)
-        print(f"⏭️ Skipping run — ~{remaining_mins} minutes remaining until next 2-hour mark.")
-        return False
 
 
 def execute_resumable(request, max_attempts=6):
@@ -134,12 +89,6 @@ def upload_to_drive(service, file_path, upload_name):
 
 
 def run_yara_listing_issues():
-    drive_service = get_drive_service()
-
-    # Check if 2 hours have elapsed since the last dropped file
-    if not should_run_now(drive_service):
-        return
-
     email = os.environ.get("YARA_EMAIL", "").strip()
     password = os.environ.get("YARA_PASSWORD", "").strip()
     if not email or not password:
@@ -294,6 +243,7 @@ def run_yara_listing_issues():
             raise TimeoutError("❌ Timed out waiting for YARA Listing Issues batch to complete.")
 
         # 8. Upload to Google Drive using the exact filename downloaded from YARA
+        drive_service = get_drive_service()
         upload_to_drive(drive_service, downloaded_path, original_filename)
 
 
