@@ -25,8 +25,8 @@ PRICING_DEST_ID = "1t1Rh5K3eLMh54xesHLNlIGIGmxEc36os"
 
 # 3. ALL LISTING REPORT AUTOMATION
 LISTING_SOURCE_ID = "107U0aO9PbC-17Ni3qAJWEnxXmrVqa9vX"
-LISTING_DEST_ID = "1_-EPg5_Pmqt7ZmYQf5El_0RowuKTKNj-"          # Output 1: seller-sku, quantity
-LISTING_SKU_ASIN_DEST_ID = "1uUX2OBEJJXBz2m6bmXuI6fLVLlyVdM-E" # Output 2: seller-sku, asin1, status
+LISTING_DEST_ID = "1_-EPg5_Pmqt7ZmYQf5El_0RowuKTKNj-"          # Output 1: seller-sku, quantity (trashes old files)
+LISTING_SKU_ASIN_DEST_ID = "1uUX2OBEJJXBz2m6bmXuI6fLVLlyVdM-E" # Output 2: seller-sku, asin1, status (keeps ALL files)
 
 SCOPES = ['https://www.googleapis.com/auth/drive']
 
@@ -159,7 +159,7 @@ def handle_daily_incremental_upload(service, dest_folder_id, date_str, csv_bytes
     Uploads 'All Listing (YYYY-MM-DD).csv'.
     If files for the same date already exist, keeps them and names the new file:
     'All Listing 1 (YYYY-MM-DD).csv', 'All Listing 2 (YYYY-MM-DD).csv', etc.
-    Trashes files from previous dates.
+    NEVER removes or trashes any existing files in this folder.
     """
     print(f"Checking Destination Folder ({dest_folder_id}) for existing same-date files...")
     
@@ -176,7 +176,6 @@ def handle_daily_incremental_upload(service, dest_folder_id, date_str, csv_bytes
     
     has_base_file = False
     max_num = 0
-    previous_day_files = []
 
     for f in existing_files:
         match = same_day_pattern.match(f['name'])
@@ -186,8 +185,6 @@ def handle_daily_incremental_upload(service, dest_folder_id, date_str, csv_bytes
                 has_base_file = True
             else:
                 max_num = max(max_num, int(num_str))
-        else:
-            previous_day_files.append(f)
 
     if not has_base_file and max_num == 0:
         new_name = f"All Listing ({date_str}).csv"
@@ -195,12 +192,10 @@ def handle_daily_incremental_upload(service, dest_folder_id, date_str, csv_bytes
         next_num = max_num + 1
         new_name = f"All Listing {next_num} ({date_str}).csv"
 
-    print(f"📁 [Output 2] Target file name: {new_name}")
+    print(f"📁 [Output 2] Target file name: {new_name} (No existing files will be removed)")
 
     if DRY_RUN:
         print(f"[DRY RUN] Would have CREATED: {new_name}")
-        for f in previous_day_files:
-            print(f"[DRY RUN] Would have TRASHED previous-day file: {f['name']}")
         return
 
     media = MediaIoBaseUpload(
@@ -218,18 +213,6 @@ def handle_daily_incremental_upload(service, dest_folder_id, date_str, csv_bytes
         supportsAllDrives=True
     ))
     print(f"✅ Successfully uploaded: {new_name}")
-
-    # Trash files from older dates while preserving all runs from today
-    for old_file in previous_day_files:
-        try:
-            service.files().update(
-                fileId=old_file['id'],
-                body={'trashed': True},
-                supportsAllDrives=True
-            ).execute()
-            print(f"🗑️ Moved previous-day file to Trash: {old_file['name']}")
-        except Exception as e:
-            print(f"⚠️ FAILED to trash {old_file['name']}: {e}")
 
 
 # ==========================================
@@ -301,7 +284,7 @@ def process_amazon_automation(service, specific_file_name=None):
     new_name = re.sub(r'\.xlsb$', ' - Extracted.csv', latest_file['name'], flags=re.IGNORECASE)
     print(f"📁 Target file name: {new_name}")
 
-    handle_upload(service, AMAZON_DEST_ID, new_name, csv_bytes)
+    handle_upload(service, AMAZON_DEST_ID, new_name, csv_bytes, cleanup_old=True)
 
 
 # ==========================================
@@ -379,7 +362,7 @@ def process_pricing_automation(service, specific_file_name=None):
     new_name = f"{base_name}_Trimmed.csv"
     print(f"📁 Target file name: {new_name}")
 
-    handle_upload(service, PRICING_DEST_ID, new_name, csv_bytes)
+    handle_upload(service, PRICING_DEST_ID, new_name, csv_bytes, cleanup_old=True)
 
 
 # ==========================================
@@ -472,6 +455,7 @@ def process_listing_automation(service, specific_file_name=None):
         return
 
     # --- OUTPUT 1: Active_Listings_Report_US_<timestamp>.csv (seller-sku, quantity) ---
+    # Replaces previous files in LISTING_DEST_ID
     if qty_dfs:
         final_qty_df = pd.concat(qty_dfs, ignore_index=True)
         final_qty_df['quantity'] = pd.to_numeric(final_qty_df['quantity'], errors='coerce').fillna(0).astype(int)
@@ -486,9 +470,10 @@ def process_listing_automation(service, specific_file_name=None):
         new_name_1 = f"Active_Listings_Report_US_{date_part}.csv"
         
         print(f"📁 [Output 1] Target file name: {new_name_1}")
-        handle_upload(service, LISTING_DEST_ID, new_name_1, csv_bytes_1)
+        handle_upload(service, LISTING_DEST_ID, new_name_1, csv_bytes_1, cleanup_old=True)
 
     # --- OUTPUT 2: All Listing [N] (YYYY-MM-DD).csv (seller-sku, asin1, status) ---
+    # Keeps ALL existing files in LISTING_SKU_ASIN_DEST_ID (never deletes anything)
     if asin_status_dfs:
         final_asin_df = pd.concat(asin_status_dfs, ignore_index=True).fillna("")
         print(f"✅ [Output 2] Merged SKU/ASIN/Status! Total rows: {len(final_asin_df)}")
@@ -504,7 +489,7 @@ def process_listing_automation(service, specific_file_name=None):
 # ==========================================
 # MAIN EXECUTION
 # ==========================================
-SCRIPT_VERSION = "v25-listing-incremental-daily-name"
+SCRIPT_VERSION = "v26-listing-keep-all-output2"
 
 if __name__ == "__main__":
     print(f"Script version: {SCRIPT_VERSION}")
