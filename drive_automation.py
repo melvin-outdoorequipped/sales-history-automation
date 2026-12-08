@@ -473,13 +473,14 @@ def process_listing_automation(service, specific_file_name=None):
         handle_upload(service, LISTING_DEST_ID, new_name_1, csv_bytes_1, cleanup_old=True)
 
     # --- OUTPUT 2: All Listing [N] (YYYY-MM-DD).csv (seller-sku, asin1, status) ---
+    # Uses Windows CRLF (\r\n) line endings so Excel VBA macros read rows properly
     # Keeps ALL existing files in LISTING_SKU_ASIN_DEST_ID (never deletes anything)
     if asin_status_dfs:
         final_asin_df = pd.concat(asin_status_dfs, ignore_index=True).fillna("")
         print(f"✅ [Output 2] Merged SKU/ASIN/Status! Total rows: {len(final_asin_df)}")
 
-        csv_buffer_2 = io.StringIO()
-        final_asin_df.to_csv(csv_buffer_2, index=False, encoding="utf-8-sig")
+        csv_buffer_2 = io.StringIO(newline="")
+        final_asin_df.to_csv(csv_buffer_2, index=False, encoding="utf-8-sig", lineterminator="\r\n")
         csv_bytes_2 = csv_buffer_2.getvalue().encode('utf-8-sig')
 
         date_str = extract_iso_date_from_filename(original_name)
@@ -489,7 +490,7 @@ def process_listing_automation(service, specific_file_name=None):
 # ==========================================
 # MAIN EXECUTION
 # ==========================================
-SCRIPT_VERSION = "v26-listing-keep-all-output2"
+SCRIPT_VERSION = "v27-listing-crlf-macro-fix"
 
 if __name__ == "__main__":
     print(f"Script version: {SCRIPT_VERSION}")
