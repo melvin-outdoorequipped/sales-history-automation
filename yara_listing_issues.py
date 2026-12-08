@@ -1,5 +1,6 @@
 import os
 import io
+import re
 import time
 import base64
 import pickle
@@ -18,9 +19,6 @@ DOWNLOADS_URL = f"{YARA_BASE_URL}/downloads?page=1&filter=&category=&status="
 DEST_FOLDER_ID = "1RfR0S9UXA1wYlYaL-JElKsDwG9P8CYSm"
 IMPORT_NAME = "Listing Issues"
 START_DATE = "01/01/2026"  # MM/DD/YYYY
-
-# Set to True if you want to trash previous Listing Issues files in the destination folder
-CLEANUP_OLD_FILES = False
 
 # Philippines Timezone (UTC+8)
 PHT = timezone(timedelta(hours=8))
@@ -59,29 +57,62 @@ def execute_resumable(request, max_attempts=6):
     return response
 
 
-def upload_to_drive(service, file_path, upload_name):
-    print(f"Uploading '{upload_name}' to Google Drive folder {DEST_FOLDER_ID}...")
+def upload_incremental_to_drive(service, file_path, date_tag, ext):
+    """
+    Uploads 'Listing Issues (YYYY-MM-DD).ext' to DEST_FOLDER_ID.
+    If a file for the same date already exists, keeps it and increments:
+    'Listing Issues 1 (YYYY-MM-DD).ext', 'Listing Issues 2 (YYYY-MM-DD).ext', etc.
+    Never deletes or trashes existing files.
+    """
+    print(f"Checking Google Drive folder ({DEST_FOLDER_ID}) for existing same-date files...")
+    dest_results = service.files().list(
+        q=f"'{DEST_FOLDER_ID}' in parents and trashed=false",
+        fields="files(id, name)",
+        supportsAllDrives=True,
+        includeItemsFromAllDrives=True
+    ).execute()
+    existing_files = dest_results.get('files', [])
 
-    old_files = []
-    if CLEANUP_OLD_FILES:
-        dest_results = service.files().list(
-            q=f"'{DEST_FOLDER_ID}' in parents and trashed=false",
-            fields="files(id, name)",
-            supportsAllDrives=True,
-            includeItemsFromAllDrives=True
-        ).execute()
-        old_files = dest_results.get('files', [])
+    same_day_pattern = re.compile(
+        rf"^Listing Issues(?:\s+(\d+))?\s+\({re.escape(date_tag)}\){re.escape(ext)}$",
+        re.IGNORECASE
+    )
+
+    has_base_file = False
+    max_num = 0
+
+    for f in existing_files:
+        match = same_day_pattern.match(f['name'])
+        if match:
+            num_str = match.group(1)
+            if num_str is None:
+                has_base_file = True
+            else:
+                max_num = max(max_num, int(num_str))
+
+    if not has_base_file and max_num == 0:
+        upload_name = f"Listing Issues ({date_tag}){ext}"
+    else:
+        upload_name = f"Listing Issues {max_num + 1} ({date_tag}){ext}"
+
+    print(f"📁 Target Drive file name: {upload_name}")
 
     with open(file_path, "rb") as f:
         file_bytes = f.read()
 
+    # Normalize CSV line endings to Windows CRLF (\r\n) for Excel VBA macro compatibility
+    if ext.lower() == ".csv":
+        file_bytes = file_bytes.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+
+    mimetype = "text/csv" if ext.lower() == ".csv" else "application/octet-stream"
     media = MediaIoBaseUpload(
         io.BytesIO(file_bytes),
-        mimetype='application/octet-stream',
+        mimetype=mimetype,
         chunksize=8 * 1024 * 1024,
         resumable=True
     )
 
+    print(f"Uploading '{upload_name}' to Google Drive...")
     execute_resumable(service.files().create(
         body={'name': upload_name, 'parents': [DEST_FOLDER_ID]},
         media_body=media,
@@ -89,18 +120,6 @@ def upload_to_drive(service, file_path, upload_name):
         supportsAllDrives=True
     ))
     print(f"✅ Successfully uploaded to Google Drive: {upload_name}")
-
-    if CLEANUP_OLD_FILES and old_files:
-        for old_file in old_files:
-            try:
-                service.files().update(
-                    fileId=old_file['id'],
-                    body={'trashed': True},
-                    supportsAllDrives=True
-                ).execute()
-                print(f"🗑️ Moved old file to Trash: {old_file['name']}")
-            except Exception as e:
-                print(f"⚠️ Failed to trash {old_file['name']}: {e}")
 
 
 def run_yara_listing_issues():
@@ -123,7 +142,7 @@ def run_yara_listing_issues():
         )
         page = context.new_page()
 
-        # 1. Navigate to tool URL (will redirect to login if unauthenticated)
+        # 1. Navigate to tool URL
         print(f"🌐 Opening {TOOL_URL}...")
         page.goto(TOOL_URL, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(2000)
@@ -140,7 +159,6 @@ def run_yara_listing_issues():
             submit_login = page.locator("button[type='submit'], button:has-text('Sign In'), button:has-text('Login'), button:has-text('Log in')").first
             submit_login.click()
 
-            # Wait until password field disappears (login completed)
             page.locator("input[type='password']").wait_for(state="detached", timeout=30000)
             page.wait_for_timeout(1500)
             print(f"✅ Signed in! Redirected to: {page.url}")
@@ -150,16 +168,11 @@ def run_yara_listing_issues():
             print(f"➡️ Navigating to {TOOL_URL}...")
             page.goto(TOOL_URL, wait_until="domcontentloaded", timeout=60000)
 
-        # Wait for the tool heading to finish rendering
         page.get_by_text("Listing Issues V2").first.wait_for(state="visible", timeout=30000)
         page.wait_for_timeout(1000)
         print(f"✅ Listing Issues V2 form loaded ({page.url}).")
 
-        # Diagnostic print of visible inputs on the page
-        all_inputs = page.locator("input:visible")
-        print(f"🔎 Found {all_inputs.count()} visible inputs on form.")
-
-        # 3. Fill Import Name (match by placeholder, label, or first visible text input)
+        # 3. Fill Import Name
         print(f"✍️ Filling Import Name: '{IMPORT_NAME}'")
         import_input = page.locator(
             "input[placeholder*='Import' i], "
@@ -168,7 +181,6 @@ def run_yara_listing_issues():
         ).first
 
         if import_input.count() == 0:
-            # Fallback to the first visible text input on the form
             import_input = page.locator("input[type='text']:visible, input:not([type]):visible").first
 
         import_input.fill(IMPORT_NAME)
@@ -184,7 +196,6 @@ def run_yara_listing_issues():
         ).first
 
         if start_el.count() == 0 or end_el.count() == 0:
-            # Fallback: date inputs are the 2nd and 3rd visible inputs after Import Name
             date_inputs = page.locator("input[type='date']:visible, input[type='text']:visible")
             start_el = date_inputs.nth(1)
             end_el = date_inputs.nth(2)
@@ -223,7 +234,7 @@ def run_yara_listing_issues():
         page.goto(DOWNLOADS_URL, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(2000)
 
-        max_wait_seconds = 900  # Wait up to 15 minutes for large date ranges
+        max_wait_seconds = 900  # Wait up to 15 minutes
         poll_interval = 15
         elapsed = 0
         downloaded_path = None
@@ -236,10 +247,13 @@ def run_yara_listing_issues():
                 row_text = target_row.inner_text()
                 if "Completed" in row_text:
                     print(f"✅ Batch status is Completed! (Waited {elapsed}s)")
-                    download_btn = target_row.locator("td:last-child button, td:last-child a").first
+
+                    actions_cell = target_row.locator("td").last
+                    # Click the first icon/button inside the Actions column (Download icon)
+                    download_btn = actions_cell.locator("button, a, [role='button'], svg").first
 
                     with page.expect_download(timeout=120000) as download_info:
-                        download_btn.click()
+                        download_btn.click(force=True)
 
                     download = download_info.value
                     original_filename = download.suggested_filename
@@ -264,11 +278,10 @@ def run_yara_listing_issues():
         if not downloaded_path or not os.path.exists(downloaded_path):
             raise TimeoutError("❌ Timed out waiting for YARA Listing Issues batch to complete.")
 
-        # 8. Upload to Google Drive
+        # 8. Upload to Google Drive with same-day incremental naming & CRLF line endings
         drive_service = get_drive_service()
         ext = os.path.splitext(original_filename)[1] or ".csv"
-        final_drive_name = f"Listing Issues ({date_tag}){ext}"
-        upload_to_drive(drive_service, downloaded_path, final_drive_name)
+        upload_incremental_to_drive(drive_service, downloaded_path, date_tag, ext)
 
 
 if __name__ == "__main__":
