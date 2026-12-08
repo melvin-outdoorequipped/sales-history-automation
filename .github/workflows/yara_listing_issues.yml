@@ -2,9 +2,13 @@ name: YARA Daily Listing Issues
 
 on:
   schedule:
-    # 4:00 PM Philippines Time (UTC+8) = 08:00 UTC
-    - cron: '0 8 * * *'
+    # Polls every 15 minutes; script runs only once >= 2 hours have passed since last file drop
+    - cron: '*/15 * * * *'
   workflow_dispatch:
+
+concurrency:
+  group: yara-listing-issues
+  cancel-in-progress: false
 
 jobs:
   download-listing-issues:
@@ -31,4 +35,5 @@ jobs:
           YARA_EMAIL: ${{ secrets.YARA_EMAIL }}
           YARA_PASSWORD: ${{ secrets.YARA_PASSWORD }}
           GOOGLE_TOKEN_PICKLE_B64: ${{ secrets.GOOGLE_TOKEN_PICKLE_B64 }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: python yara_listing_issues.py
