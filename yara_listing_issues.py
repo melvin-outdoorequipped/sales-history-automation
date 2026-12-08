@@ -1,0 +1,247 @@
+import os
+import io
+import time
+import base64
+import pickle
+import httplib2
+from datetime import datetime, timezone, timedelta
+from playwright.sync_api import sync_playwright
+from google.auth.transport.requests import Request
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseUpload
+
+# --- CONFIGURATION ---
+YARA_BASE_URL = "https://yara.outdoorequippedservice.com"
+TOOL_URL = f"{YARA_BASE_URL}/tools/listing-issues-v2"
+DOWNLOADS_URL = f"{YARA_BASE_URL}/downloads?page=1&filter=&category=&status="
+
+DEST_FOLDER_ID = "1RfR0S9UXA1wYlYaL-JElKsDwG9P8CYSm"
+IMPORT_NAME = "Listing Issues"
+START_DATE = "01/01/2026"  # MM/DD/YYYY
+
+# Set to True if you want to trash previous Listing Issues files in the destination folder
+CLEANUP_OLD_FILES = False
+
+# Philippines Timezone (UTC+8)
+PHT = timezone(timedelta(hours=8))
+
+
+def get_drive_service():
+    print("Authenticating with Google Drive via OAuth...")
+    token_b64 = os.environ.get("GOOGLE_TOKEN_PICKLE_B64")
+    if not token_b64:
+        raise ValueError("❌ GOOGLE_TOKEN_PICKLE_B64 environment variable is missing!")
+
+    creds = pickle.loads(base64.b64decode(token_b64))
+    if not creds.valid:
+        if creds.expired and creds.refresh_token:
+            print("Token expired, refreshing...")
+            creds.refresh(Request())
+
+    return build('drive', 'v3', credentials=creds)
+
+
+def execute_resumable(request, max_attempts=6):
+    response = None
+    attempt = 0
+    while response is None:
+        try:
+            status, response = request.next_chunk(num_retries=5)
+            if status:
+                print(f"   Upload progress: {int(status.progress() * 100)}%")
+        except (OSError, httplib2.HttpLib2Error) as e:
+            attempt += 1
+            if attempt > max_attempts:
+                raise
+            wait = min(2 ** attempt, 30)
+            print(f"⚠️ Connection problem ({type(e).__name__}); retry {attempt}/{max_attempts} in {wait}s...")
+            time.sleep(wait)
+    return response
+
+
+def upload_to_drive(service, file_path, upload_name):
+    print(f"Uploading '{upload_name}' to Google Drive folder {DEST_FOLDER_ID}...")
+
+    old_files = []
+    if CLEANUP_OLD_FILES:
+        dest_results = service.files().list(
+            q=f"'{DEST_FOLDER_ID}' in parents and trashed=false",
+            fields="files(id, name)",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True
+        ).execute()
+        old_files = dest_results.get('files', [])
+
+    with open(file_path, "rb") as f:
+        file_bytes = f.read()
+
+    media = MediaIoBaseUpload(
+        io.BytesIO(file_bytes),
+        mimetype='application/octet-stream',
+        chunksize=8 * 1024 * 1024,
+        resumable=True
+    )
+
+    execute_resumable(service.files().create(
+        body={'name': upload_name, 'parents': [DEST_FOLDER_ID]},
+        media_body=media,
+        fields='id',
+        supportsAllDrives=True
+    ))
+    print(f"✅ Successfully uploaded to Google Drive: {upload_name}")
+
+    if CLEANUP_OLD_FILES and old_files:
+        for old_file in old_files:
+            try:
+                service.files().update(
+                    fileId=old_file['id'],
+                    body={'trashed': True},
+                    supportsAllDrives=True
+                ).execute()
+                print(f"🗑️ Moved old file to Trash: {old_file['name']}")
+            except Exception as e:
+                print(f"⚠️ Failed to trash {old_file['name']}: {e}")
+
+
+def run_yara_listing_issues():
+    email = os.environ.get("YARA_EMAIL", "").strip()
+    password = os.environ.get("YARA_PASSWORD", "").strip()
+    if not email or not password:
+        raise ValueError("❌ YARA_EMAIL or YARA_PASSWORD secret is missing!")
+
+    today_pht = datetime.now(PHT)
+    end_date_str = today_pht.strftime("%m/%d/%Y")
+    date_tag = today_pht.strftime("%Y-%m-%d")
+
+    print(f"📅 Date Range: {START_DATE} -> {end_date_str} (PHT)")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            accept_downloads=True,
+            viewport={"width": 1440, "height": 900}
+        )
+        page = context.new_page()
+
+        # 1. Navigate to tool URL (will redirect to login if unauthenticated)
+        print(f"🌐 Opening {TOOL_URL}...")
+        page.goto(TOOL_URL, wait_until="networkidle", timeout=60000)
+
+        # 2. Handle Login if redirected to login screen
+        if "login" in page.url.lower() or page.locator("input[type='password']").count() > 0:
+            print("🔐 Login screen detected. Signing in...")
+            email_input = page.locator("input[type='email'], input[name='email'], input[placeholder*='Email' i]").first
+            pass_input = page.locator("input[type='password']").first
+
+            email_input.fill(email)
+            pass_input.fill(password)
+
+            submit_login = page.locator("button[type='submit'], button:has-text('Sign In'), button:has-text('Login')").first
+            submit_login.click()
+            page.wait_for_load_state("networkidle", timeout=60000)
+
+            # Ensure we land on the Listing Issues V2 tool page
+            if "/tools/listing-issues-v2" not in page.url:
+                page.goto(TOOL_URL, wait_until="networkidle", timeout=60000)
+
+        print("✅ Logged in and on Listing Issues V2 page.")
+
+        # 3. Fill Import Name
+        print(f"✍️ Filling Import Name: '{IMPORT_NAME}'")
+        import_input = page.locator("input[placeholder*='Import Name' i], input[name*='name' i]").first
+        import_input.fill(IMPORT_NAME)
+
+        # 4. Set Start Date and End Date
+        # Handles both standard text inputs (MM/DD/YYYY) and native HTML5 date inputs (YYYY-MM-DD)
+        date_inputs = page.locator("input[type='date'], input[placeholder*='/' i], input[value*='/']")
+        if date_inputs.count() >= 2:
+            start_el = date_inputs.nth(0)
+            end_el = date_inputs.nth(1)
+
+            start_type = start_el.get_attribute("type") or "text"
+            if start_type == "date":
+                start_el.fill("2026-01-01")
+                end_el.fill(today_pht.strftime("%Y-%m-%d"))
+            else:
+                start_el.click()
+                start_el.fill("")
+                start_el.type(START_DATE, delay=30)
+
+                end_el.click()
+                end_el.fill("")
+                end_el.type(end_date_str, delay=30)
+            print(f"✅ Set Start Date ({START_DATE}) and End Date ({end_date_str}).")
+        else:
+            print("⚠️ Warning: Could not locate 2 date inputs automatically; verify page layout.")
+
+        # 5. Check all 9 issue checkboxes
+        checkboxes = page.locator("input[type='checkbox']")
+        cb_count = checkboxes.count()
+        print(f"☑️ Found {cb_count} checkboxes. Checking all listing issues...")
+        for i in range(cb_count):
+            cb = checkboxes.nth(i)
+            if not cb.is_checked():
+                cb.check(force=True)
+
+        # 6. Click Submit
+        print("🚀 Submitting Listing Issues V2 job...")
+        submit_btn = page.locator("button:has-text('Submit'), button[type='submit']").first
+        submit_btn.click()
+        page.wait_for_timeout(4000)
+
+        # 7. Go to Downloads page and poll until the newest 'listing-issues-v2' batch completes
+        print(f"📥 Navigating to Downloads page: {DOWNLOADS_URL}")
+        page.goto(DOWNLOADS_URL, wait_until="networkidle", timeout=60000)
+
+        max_wait_seconds = 900  # Wait up to 15 minutes for large date ranges
+        poll_interval = 15
+        elapsed = 0
+        downloaded_path = None
+        original_filename = None
+
+        while elapsed < max_wait_seconds:
+            # Find the top-most row matching 'listing-issues-v2'
+            target_row = page.locator("tr:has-text('listing-issues-v2')").first
+
+            if target_row.count() > 0:
+                row_text = target_row.inner_text()
+                if "Completed" in row_text:
+                    print(f"✅ Batch status is Completed! (Waited {elapsed}s)")
+                    # Click the first button in the Actions column (the Download icon)
+                    download_btn = target_row.locator("td:last-child button, td:last-child a").first
+
+                    with page.expect_download(timeout=120000) as download_info:
+                        download_btn.click()
+
+                    download = download_info.value
+                    original_filename = download.suggested_filename
+                    downloaded_path = f"/tmp/{original_filename}"
+                    download.save_as(downloaded_path)
+                    print(f"💾 Downloaded file locally: {downloaded_path}")
+                    break
+                elif "Failed" in row_text or "Error" in row_text:
+                    raise RuntimeError(f"❌ YARA batch failed! Row details: {row_text}")
+                else:
+                    print(f"⏳ Still processing ({elapsed}s elapsed)... refreshing status...")
+            else:
+                print(f"⏳ Waiting for batch row to appear ({elapsed}s elapsed)...")
+
+            time.sleep(poll_interval)
+            elapsed += poll_interval
+            page.reload(wait_until="networkidle", timeout=60000)
+
+        browser.close()
+
+        if not downloaded_path or not os.path.exists(downloaded_path):
+            raise TimeoutError("❌ Timed out waiting for YARA Listing Issues batch to complete.")
+
+        # 8. Upload to Google Drive
+        drive_service = get_drive_service()
+        # Preserve original extension (.csv or .xlsx) and include today's date
+        ext = os.path.splitext(original_filename)[1] or ".csv"
+        final_drive_name = f"Listing Issues ({date_tag}){ext}"
+        upload_to_drive(drive_service, downloaded_path, final_drive_name)
+
+
+if __name__ == "__main__":
+    run_yara_listing_issues()
