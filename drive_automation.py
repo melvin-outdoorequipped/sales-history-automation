@@ -8,6 +8,7 @@ import httplib2
 import pandas as pd
 import base64
 import pickle
+from datetime import datetime
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
@@ -22,9 +23,10 @@ AMAZON_DEST_ID = "1HvxOOvh8kwMO1qHS1Vg5mI1sB2VlAA3g"
 PRICING_SOURCE_ID = "1OLCSaeQTiBUKapL3_y-phslrmPDjULAy"
 PRICING_DEST_ID = "1t1Rh5K3eLMh54xesHLNlIGIGmxEc36os"
 
-# 3. ALL LISTING REPORT AUTOMATION (New)
+# 3. ALL LISTING REPORT AUTOMATION
 LISTING_SOURCE_ID = "107U0aO9PbC-17Ni3qAJWEnxXmrVqa9vX"
-LISTING_DEST_ID = "1_-EPg5_Pmqt7ZmYQf5El_0RowuKTKNj-"
+LISTING_DEST_ID = "1_-EPg5_Pmqt7ZmYQf5El_0RowuKTKNj-"          # Output 1: seller-sku, quantity
+LISTING_SKU_ASIN_DEST_ID = "1uUX2OBEJJXBz2m6bmXuI6fLVLlyVdM-E" # Output 2: seller-sku, asin1, status
 
 SCOPES = ['https://www.googleapis.com/auth/drive']
 
@@ -104,8 +106,8 @@ def get_latest_file(service, folder_id, file_type="amazon", specific_file_name=N
     files = results.get('files', [])
     return files[0] if files else None
 
-def handle_upload(service, dest_folder_id, new_name, csv_bytes):
-    print("Checking Destination Folder for existing files...")
+def handle_upload(service, dest_folder_id, new_name, csv_bytes, cleanup_old=True):
+    print(f"Checking Destination Folder ({dest_folder_id}) for existing files...")
     
     dest_results = service.files().list(
         q=f"'{dest_folder_id}' in parents and trashed=false",
@@ -118,8 +120,9 @@ def handle_upload(service, dest_folder_id, new_name, csv_bytes):
 
     if DRY_RUN:
         print(f"[DRY RUN] Would have CREATED a brand new file: {new_name}")
-        for f in old_files:
-            print(f"[DRY RUN] Would have TRASHED old file: {f['name']}")
+        if cleanup_old:
+            for f in old_files:
+                print(f"[DRY RUN] Would have TRASHED old file: {f['name']}")
         return
 
     media = MediaIoBaseUpload(
@@ -138,8 +141,8 @@ def handle_upload(service, dest_folder_id, new_name, csv_bytes):
     ))
     print(f"✅ Successfully uploaded: {new_name}")
 
-    # 🧹 CLEANUP: Trash all old files
-    if old_files:
+    # 🧹 CLEANUP: Trash all old files if cleanup_old is True
+    if cleanup_old and old_files:
         for old_file in old_files:
             try:
                 service.files().update(
@@ -150,6 +153,83 @@ def handle_upload(service, dest_folder_id, new_name, csv_bytes):
                 print(f"🗑️ Moved to Trash: {old_file['name']}")
             except Exception as e:
                 print(f"⚠️ FAILED to trash {old_file['name']}: {e}")
+
+def handle_daily_incremental_upload(service, dest_folder_id, date_str, csv_bytes):
+    """
+    Uploads 'All Listing (YYYY-MM-DD).csv'.
+    If files for the same date already exist, keeps them and names the new file:
+    'All Listing 1 (YYYY-MM-DD).csv', 'All Listing 2 (YYYY-MM-DD).csv', etc.
+    Trashes files from previous dates.
+    """
+    print(f"Checking Destination Folder ({dest_folder_id}) for existing same-date files...")
+    
+    dest_results = service.files().list(
+        q=f"'{dest_folder_id}' in parents and trashed=false",
+        fields="files(id, name)",
+        supportsAllDrives=True,
+        includeItemsFromAllDrives=True
+    ).execute()
+    existing_files = dest_results.get('files', [])
+
+    # Pattern matches "All Listing (2026-12-07).csv" or "All Listing 1 (2026-12-07).csv"
+    same_day_pattern = re.compile(rf"^All Listing(?:\s+(\d+))?\s+\({re.escape(date_str)}\)\.csv$", re.IGNORECASE)
+    
+    has_base_file = False
+    max_num = 0
+    previous_day_files = []
+
+    for f in existing_files:
+        match = same_day_pattern.match(f['name'])
+        if match:
+            num_str = match.group(1)
+            if num_str is None:
+                has_base_file = True
+            else:
+                max_num = max(max_num, int(num_str))
+        else:
+            previous_day_files.append(f)
+
+    if not has_base_file and max_num == 0:
+        new_name = f"All Listing ({date_str}).csv"
+    else:
+        next_num = max_num + 1
+        new_name = f"All Listing {next_num} ({date_str}).csv"
+
+    print(f"📁 [Output 2] Target file name: {new_name}")
+
+    if DRY_RUN:
+        print(f"[DRY RUN] Would have CREATED: {new_name}")
+        for f in previous_day_files:
+            print(f"[DRY RUN] Would have TRASHED previous-day file: {f['name']}")
+        return
+
+    media = MediaIoBaseUpload(
+        io.BytesIO(csv_bytes),
+        mimetype='text/csv',
+        chunksize=8 * 1024 * 1024,
+        resumable=True
+    )
+
+    print(f"Uploading NEW file: '{new_name}'...")
+    execute_resumable(service.files().create(
+        body={'name': new_name, 'parents': [dest_folder_id]},
+        media_body=media,
+        fields='id',
+        supportsAllDrives=True
+    ))
+    print(f"✅ Successfully uploaded: {new_name}")
+
+    # Trash files from older dates while preserving all runs from today
+    for old_file in previous_day_files:
+        try:
+            service.files().update(
+                fileId=old_file['id'],
+                body={'trashed': True},
+                supportsAllDrives=True
+            ).execute()
+            print(f"🗑️ Moved previous-day file to Trash: {old_file['name']}")
+        except Exception as e:
+            print(f"⚠️ FAILED to trash {old_file['name']}: {e}")
 
 
 # ==========================================
@@ -305,19 +385,32 @@ def process_pricing_automation(service, specific_file_name=None):
 # ==========================================
 # AUTOMATION 3: ALL LISTING REPORT (ZIP)
 # ==========================================
-def extract_sku_qty_from_df(df):
-    """Helper to safely extract seller-sku and quantity regardless of casing/whitespace."""
-    actual_cols = {str(c).strip().lower(): c for c in df.columns}
+def extract_columns_from_df(df, required_cols):
+    """Helper to safely extract specified columns regardless of casing/whitespace/BOM."""
+    actual_cols = {str(c).strip().lstrip("\ufeff").lower(): c for c in df.columns}
     out_df = pd.DataFrame()
     
-    for req_col in ["seller-sku", "quantity"]:
-        if req_col in actual_cols:
-            out_df[req_col] = df[actual_cols[req_col]]
+    for req_col in required_cols:
+        if req_col.lower() in actual_cols:
+            out_df[req_col] = df[actual_cols[req_col.lower()]]
         else:
             raise KeyError(f"Missing required column '{req_col}'. Found columns: {list(df.columns)}")
             
-    out_df = out_df.dropna(subset=["seller-sku"])
+    out_df = out_df.dropna(how="all")
+    if "seller-sku" in out_df.columns:
+        out_df = out_df.dropna(subset=["seller-sku"])
     return out_df
+
+def extract_iso_date_from_filename(filename):
+    """
+    Extracts MM-DD-YYYY from 'All+Listings+Report_12-07-2026 0215AM EST.zip'
+    and converts it to '2026-12-07'. Falls back to today's date if not found.
+    """
+    match = re.search(r'(\d{2})-(\d{2})-(\d{4})', filename)
+    if match:
+        mm, dd, yyyy = match.groups()
+        return f"{yyyy}-{mm}-{dd}"
+    return datetime.now().strftime("%Y-%m-%d")
 
 def process_listing_automation(service, specific_file_name=None):
     print("\n" + "="*50)
@@ -344,7 +437,8 @@ def process_listing_automation(service, specific_file_name=None):
             print(f"   Download progress: {int(status.progress() * 100)}%")
     fh.seek(0)
 
-    merged_dfs = []
+    qty_dfs = []
+    asin_status_dfs = []
 
     try:
         with zipfile.ZipFile(fh, 'r') as z:
@@ -359,55 +453,63 @@ def process_listing_automation(service, specific_file_name=None):
                 with z.open(inner_name) as inner_file:
                     if lower_name.endswith(('.xlsx', '.xls', '.xlsb')):
                         excel_bytes = io.BytesIO(inner_file.read())
-                        sheets_dict = pd.read_excel(excel_bytes, sheet_name=None, engine='calamine')
+                        sheets_dict = pd.read_excel(excel_bytes, sheet_name=None, dtype=str, engine='calamine')
                         for sheet_name, sheet_df in sheets_dict.items():
                             print(f"   📄 Reading Excel '{inner_name}' -> Sheet '{sheet_name}' ({len(sheet_df)} rows)")
-                            merged_dfs.append(extract_sku_qty_from_df(sheet_df))
+                            qty_dfs.append(extract_columns_from_df(sheet_df, ["seller-sku", "quantity"]))
+                            asin_status_dfs.append(extract_columns_from_df(sheet_df, ["seller-sku", "asin1", "status"]))
                             
                     elif lower_name.endswith(('.txt', '.tsv', '.csv')):
                         raw_bytes = inner_file.read()
                         sep = '\t' if lower_name.endswith(('.txt', '.tsv')) else ','
-                        df = pd.read_csv(io.BytesIO(raw_bytes), sep=sep, low_memory=False)
+                        df = pd.read_csv(io.BytesIO(raw_bytes), sep=sep, dtype=str, low_memory=False)
                         print(f"   📄 Reading Text/CSV '{inner_name}' ({len(df)} rows)")
-                        merged_dfs.append(extract_sku_qty_from_df(df))
+                        qty_dfs.append(extract_columns_from_df(df, ["seller-sku", "quantity"]))
+                        asin_status_dfs.append(extract_columns_from_df(df, ["seller-sku", "asin1", "status"]))
 
     except Exception as e:
         print(f"❌ Error extracting/parsing ZIP contents: {e}")
         return
 
-    if not merged_dfs:
-        print("❌ No valid data extracted from the ZIP archive.")
-        return
+    # --- OUTPUT 1: Active_Listings_Report_US_<timestamp>.csv (seller-sku, quantity) ---
+    if qty_dfs:
+        final_qty_df = pd.concat(qty_dfs, ignore_index=True)
+        final_qty_df['quantity'] = pd.to_numeric(final_qty_df['quantity'], errors='coerce').fillna(0).astype(int)
+        print(f"✅ [Output 1] Merged SKU/Qty! Total rows: {len(final_qty_df)}")
 
-    final_df = pd.concat(merged_dfs, ignore_index=True)
-    final_df['quantity'] = pd.to_numeric(final_df['quantity'], errors='coerce').fillna(0).astype(int)
-    
-    print(f"✅ Merged data! Total rows: {len(final_df)}, Columns: {list(final_df.columns)}")
+        csv_buffer_1 = io.StringIO()
+        final_qty_df.to_csv(csv_buffer_1, index=False)
+        csv_bytes_1 = csv_buffer_1.getvalue().encode('utf-8')
 
-    csv_buffer = io.StringIO()
-    final_df.to_csv(csv_buffer, index=False)
-    csv_bytes = csv_buffer.getvalue().encode('utf-8')
+        base_name = re.sub(r'\.zip$', '', original_name, flags=re.IGNORECASE)
+        date_part = re.sub(r'^All[\+\s_]Listings[\+\s_]Report_', '', base_name, flags=re.IGNORECASE)
+        new_name_1 = f"Active_Listings_Report_US_{date_part}.csv"
+        
+        print(f"📁 [Output 1] Target file name: {new_name_1}")
+        handle_upload(service, LISTING_DEST_ID, new_name_1, csv_bytes_1)
 
-    # Extract timestamp portion from "All+Listings+Report_12-07-2026 0215AM EST.zip"
-    base_name = re.sub(r'\.zip$', '', original_name, flags=re.IGNORECASE)
-    date_part = re.sub(r'^All[\+\s_]Listings[\+\s_]Report_', '', base_name, flags=re.IGNORECASE)
-    new_name = f"Active_Listings_Report_US_{date_part}.csv"
-    
-    print(f"📁 Target file name: {new_name}")
+    # --- OUTPUT 2: All Listing [N] (YYYY-MM-DD).csv (seller-sku, asin1, status) ---
+    if asin_status_dfs:
+        final_asin_df = pd.concat(asin_status_dfs, ignore_index=True).fillna("")
+        print(f"✅ [Output 2] Merged SKU/ASIN/Status! Total rows: {len(final_asin_df)}")
 
-    handle_upload(service, LISTING_DEST_ID, new_name, csv_bytes)
+        csv_buffer_2 = io.StringIO()
+        final_asin_df.to_csv(csv_buffer_2, index=False, encoding="utf-8-sig")
+        csv_bytes_2 = csv_buffer_2.getvalue().encode('utf-8-sig')
+
+        date_str = extract_iso_date_from_filename(original_name)
+        handle_daily_incremental_upload(service, LISTING_SKU_ASIN_DEST_ID, date_str, csv_bytes_2)
 
 
 # ==========================================
 # MAIN EXECUTION
 # ==========================================
-SCRIPT_VERSION = "v23-complete-targeted-listing"
+SCRIPT_VERSION = "v25-listing-incremental-daily-name"
 
 if __name__ == "__main__":
     print(f"Script version: {SCRIPT_VERSION}")
     service = get_drive_service()
     
-    # 1. Check if GitHub sent a specific folder and/or file to process
     target_file = os.environ.get("INPUT_FILE_NAME", "").strip()
     target_folder_id = os.environ.get("INPUT_FOLDER_ID", "").strip()
     
