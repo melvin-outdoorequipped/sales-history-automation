@@ -1,0 +1,34 @@
+name: YARA Daily Listing Issues
+
+on:
+  schedule:
+    # 4:00 PM Philippines Time (UTC+8) = 08:00 UTC
+    - cron: '0 8 * * *'
+  workflow_dispatch:
+
+jobs:
+  download-listing-issues:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies & Playwright Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install playwright google-api-python-client google-auth google-auth-oauthlib google-auth-httplib2 httplib2
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Run YARA Listing Issues Automation
+        env:
+          YARA_EMAIL: ${{ secrets.YARA_EMAIL }}
+          YARA_PASSWORD: ${{ secrets.YARA_PASSWORD }}
+          GOOGLE_TOKEN_PICKLE_B64: ${{ secrets.GOOGLE_TOKEN_PICKLE_B64 }}
+        run: python yara_listing_issues.py
