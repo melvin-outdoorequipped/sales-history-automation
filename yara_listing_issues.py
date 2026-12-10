@@ -6,7 +6,7 @@ import base64
 import pickle
 import httplib2
 from datetime import datetime, timezone, timedelta
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
@@ -23,7 +23,13 @@ START_DATE = "01/01/2026"  # MM/DD/YYYY
 # Philippines Timezone (UTC+8)
 PHT = timezone(timedelta(hours=8))
 
-DELETE_HINT = re.compile(r"delete|trash|remove|destroy|text-red|danger", re.IGNORECASE)
+# Controls we must never click: delete/trash, refresh/re-run, and the "view" (eye) icon.
+DELETE_HINT = re.compile(
+    r"delete|trash|remove|destroy|text-red|danger"
+    r"|refresh|rotate|retry|rerun|re-run|reprocess|sync|redo"
+    r"|lucide-eye|fa-eye|\beye\b|bi-eye",
+    re.IGNORECASE,
+)
 DOWNLOAD_HINT = re.compile(r"download|export|\.csv|\.xlsx|file-down|arrow-down", re.IGNORECASE)
 
 
@@ -170,6 +176,75 @@ def pick_download_button(row):
         print("⚠️ No explicit download marker found; using the only non-delete control.")
         return safe[0]
 
+    return None
+
+
+def list_candidates(row):
+    """
+    Every possible action control in the row: buttons/links AND bare icons (svg),
+    since YARA's row icons are not real <button>/<a> elements.
+    Each candidate is tagged as delete-looking and/or download-looking using its own
+    attributes plus those of its nearest clickable parent.
+    """
+    loc = row.locator("a, button, [role='button'], svg, [onclick], .cursor-pointer")
+    n = loc.count()
+    print(f"🔎 Found {n} possible action elements in the row:")
+    out = []
+    for i in range(n):
+        el = loc.nth(i)
+        try:
+            meta = el.evaluate(
+                """e => {
+                    const p = e.closest('a,button,[role=button],[onclick],.cursor-pointer') || e.parentElement;
+                    const pa = p ? [
+                        p.tagName,
+                        p.getAttribute('title') || '',
+                        p.getAttribute('aria-label') || '',
+                        p.getAttribute('href') || '',
+                        (p.getAttribute('class') || '')
+                    ].join(' ') : '';
+                    return [e.tagName, pa, e.outerHTML].join(' | ');
+                }"""
+            )
+        except Exception as ex:
+            print(f"   [{i}] (could not read element: {ex})")
+            continue
+        is_delete = bool(DELETE_HINT.search(meta))
+        is_download = bool(DOWNLOAD_HINT.search(meta))
+        print(f"   [{i}] delete={is_delete} download={is_download} :: {meta[:250]}")
+        out.append({"el": el, "delete": is_delete, "download": is_download})
+    return out
+
+
+def try_download(page, row):
+    """
+    Click candidate icons (never delete-looking ones) until one triggers a file download.
+    Delete confirmations are auto-dismissed by the dialog handler, so an unlabelled
+    delete icon can't destroy anything.
+    """
+    try:
+        html = row.evaluate("e => e.outerHTML")
+        print(f"🧱 Row HTML (first 3000 chars): {html[:3000]}")
+    except Exception as e:
+        print(f"⚠️ Could not read row HTML: {e}")
+
+    candidates = list_candidates(row)
+    ordered = (
+        [c for c in candidates if c["download"] and not c["delete"]]
+        + [c for c in candidates if not c["download"] and not c["delete"]]
+    )
+
+    for idx, c in enumerate(ordered):
+        try:
+            print(f"👆 Trying candidate {idx + 1}/{len(ordered)}...")
+            with page.expect_download(timeout=10000) as info:
+                c["el"].click(force=True)
+            print("✅ Download started.")
+            return info.value
+        except PWTimeout:
+            print("   No download from this element, trying next...")
+        except Exception as e:
+            print(f"   Click failed ({type(e).__name__}: {e}), trying next...")
     return None
 
 
@@ -333,24 +408,15 @@ def run_yara_listing_issues():
                 if "Completed" in row_text:
                     print(f"✅ Batch status is Completed! (Waited {elapsed}s) -> {row_text}")
 
-                    download_btn = pick_download_button(target_row)
-                    if download_btn is None:
-                        save_debug(page, "no_download_button")
+                    download = try_download(page, target_row)
+                    if download is None:
+                        save_debug(page, "no_download")
                         browser.close()
                         raise RuntimeError(
-                            "❌ Could not identify a safe Download button in the completed row. "
-                            "See the logged clickable elements / debug files."
+                            "❌ No element in the completed row triggered a download. "
+                            "See the logged row HTML / candidates above."
                         )
 
-                    try:
-                        with page.expect_download(timeout=60000) as download_info:
-                            download_btn.click(force=True)
-                    except Exception:
-                        save_debug(page, "download_timeout")
-                        browser.close()
-                        raise
-
-                    download = download_info.value
                     original_filename = download.suggested_filename
                     downloaded_path = f"/tmp/{original_filename}"
                     download.save_as(downloaded_path)
