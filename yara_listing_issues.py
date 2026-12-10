@@ -23,6 +23,9 @@ START_DATE = "01/01/2026"  # MM/DD/YYYY
 # Philippines Timezone (UTC+8)
 PHT = timezone(timedelta(hours=8))
 
+DELETE_HINT = re.compile(r"delete|trash|remove|destroy|text-red|danger", re.IGNORECASE)
+DOWNLOAD_HINT = re.compile(r"download|export|\.csv|\.xlsx|file-down|arrow-down", re.IGNORECASE)
+
 
 def get_drive_service():
     print("Authenticating with Google Drive via OAuth...")
@@ -117,6 +120,70 @@ def find_newest_batch_container(page):
     return None
 
 
+def pick_download_button(row):
+    """
+    Choose the Download control in a completed row WITHOUT assuming its position.
+    Never returns anything that looks like a delete/trash/remove control.
+    Logs every clickable element so the choice is visible in the workflow log.
+    """
+    clickable = row.locator("a, button, [role='button']")
+    n = clickable.count()
+    print(f"🔎 Found {n} clickable elements in the row:")
+
+    safe = []          # non-delete elements
+    best = None        # non-delete element that looks like a download
+
+    for i in range(n):
+        el = clickable.nth(i)
+        try:
+            meta = el.evaluate(
+                """e => [
+                    e.tagName,
+                    e.getAttribute('title') || '',
+                    e.getAttribute('aria-label') || '',
+                    e.getAttribute('href') || '',
+                    e.hasAttribute('download') ? 'download' : '',
+                    (e.className && e.className.toString()) || '',
+                    (e.innerText || '').trim(),
+                    e.innerHTML
+                ].join(' | ')"""
+            )
+        except Exception as ex:
+            print(f"   [{i}] (could not read element: {ex})")
+            continue
+
+        is_delete = bool(DELETE_HINT.search(meta))
+        is_download = bool(DOWNLOAD_HINT.search(meta))
+        print(f"   [{i}] delete={is_delete} download={is_download} :: {meta[:220]}")
+
+        if is_delete:
+            continue
+        safe.append(el)
+        if is_download and best is None:
+            best = el
+
+    if best is not None:
+        return best
+
+    # No explicit download marker: only fall back if exactly one safe element remains
+    if len(safe) == 1:
+        print("⚠️ No explicit download marker found; using the only non-delete control.")
+        return safe[0]
+
+    return None
+
+
+def save_debug(page, tag):
+    """Save a screenshot + HTML so failures are diagnosable from the workflow artifacts."""
+    try:
+        page.screenshot(path=f"/tmp/debug_{tag}.png", full_page=True)
+        with open(f"/tmp/debug_{tag}.html", "w", encoding="utf-8") as f:
+            f.write(page.content())
+        print(f"🧪 Saved debug files: /tmp/debug_{tag}.png, /tmp/debug_{tag}.html")
+    except Exception as e:
+        print(f"⚠️ Could not save debug files: {e}")
+
+
 def run_yara_listing_issues():
     email = os.environ.get("YARA_EMAIL", "").strip()
     password = os.environ.get("YARA_PASSWORD", "").strip()
@@ -136,7 +203,16 @@ def run_yara_listing_issues():
         )
         page = context.new_page()
 
-        page.on("dialog", lambda dialog: (print(f"⚠️ Dialog appeared: {dialog.message}"), dialog.accept()))
+        # NEVER auto-accept a delete confirmation.
+        def handle_dialog(dialog):
+            print(f"⚠️ Dialog appeared: {dialog.message}")
+            if re.search(r"delete|remove|trash", dialog.message, re.IGNORECASE):
+                print("🛑 Dismissing delete confirmation.")
+                dialog.dismiss()
+            else:
+                dialog.accept()
+
+        page.on("dialog", handle_dialog)
 
         # 1. Navigate to tool URL
         print(f"🌐 Opening {TOOL_URL}...")
@@ -211,7 +287,7 @@ def run_yara_listing_issues():
             end_el.press("Tab")
         print(f"✅ Set Start Date ({START_DATE}) and End Date ({end_date_str}) [input type: {start_type}].")
 
-        # 5. Check all 9 issue checkboxes
+        # 5. Check all issue checkboxes
         checkboxes = page.locator("input[type='checkbox']")
         cb_count = checkboxes.count()
         print(f"☑️ Found {cb_count} checkboxes. Checking all listing issues...")
@@ -257,15 +333,22 @@ def run_yara_listing_issues():
                 if "Completed" in row_text:
                     print(f"✅ Batch status is Completed! (Waited {elapsed}s) -> {row_text}")
 
-                    # Click the download button/link (last clickable element in the row)
-                    clickable = target_row.locator("a, button, [role='button']")
-                    if clickable.count() > 0:
-                        download_btn = clickable.last
-                    else:
-                        download_btn = target_row.locator("svg").last
+                    download_btn = pick_download_button(target_row)
+                    if download_btn is None:
+                        save_debug(page, "no_download_button")
+                        browser.close()
+                        raise RuntimeError(
+                            "❌ Could not identify a safe Download button in the completed row. "
+                            "See the logged clickable elements / debug files."
+                        )
 
-                    with page.expect_download(timeout=120000) as download_info:
-                        download_btn.click(force=True)
+                    try:
+                        with page.expect_download(timeout=60000) as download_info:
+                            download_btn.click(force=True)
+                    except Exception:
+                        save_debug(page, "download_timeout")
+                        browser.close()
+                        raise
 
                     download = download_info.value
                     original_filename = download.suggested_filename
@@ -274,6 +357,8 @@ def run_yara_listing_issues():
                     print(f"💾 Downloaded file locally: {downloaded_path}")
                     break
                 elif "Failed" in row_text or "Error" in row_text:
+                    save_debug(page, "batch_failed")
+                    browser.close()
                     raise RuntimeError(f"❌ YARA batch failed! Row details: {row_text}")
                 else:
                     print(f"⏳ Still processing ({elapsed}s elapsed)... [{row_text}]")
