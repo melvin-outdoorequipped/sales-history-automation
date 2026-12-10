@@ -89,6 +89,34 @@ def upload_to_drive(service, file_path, upload_name):
     print(f"✅ Successfully uploaded to Google Drive: {upload_name}")
 
 
+def find_newest_batch_container(page):
+    """
+    Finds the newest download row/card matching Listing Issues, regardless of whether
+    YARA renders rows as <tr>, [role='row'], or flex/grid <div> cards.
+    """
+    row_pattern = re.compile(r"listing[- ]issues", re.IGNORECASE)
+    status_pattern = re.compile(r"(Completed|Processing|Pending|Queued|Failed|Error)", re.IGNORECASE)
+
+    # 1. Standard table or ARIA rows
+    for selector in ["tr", "[role='row']"]:
+        loc = page.locator(selector).filter(has_text=row_pattern)
+        if loc.count() > 0:
+            return loc.first
+
+    # 2. Div-based rows/cards that contain both the batch name and a status badge
+    div_rows = page.locator("div").filter(has_text=row_pattern).filter(has_text=status_pattern)
+    count = div_rows.count()
+    if count > 0:
+        # Narrowest matching container (deepest in DOM) is the individual row card
+        for i in range(count - 1, -1, -1):
+            candidate = div_rows.nth(i)
+            text = candidate.inner_text()
+            if len(text) < 600:
+                return candidate
+
+    return None
+
+
 def run_yara_listing_issues():
     email = os.environ.get("YARA_EMAIL", "").strip()
     password = os.environ.get("YARA_PASSWORD", "").strip()
@@ -108,7 +136,6 @@ def run_yara_listing_issues():
         )
         page = context.new_page()
 
-        # Log any browser alert/confirm dialogs
         page.on("dialog", lambda dialog: (print(f"⚠️ Dialog appeared: {dialog.message}"), dialog.accept()))
 
         # 1. Navigate to tool URL
@@ -193,12 +220,16 @@ def run_yara_listing_issues():
             if not cb.is_checked():
                 cb.check(force=True)
 
-        # 6. Click Submit and wait for network/navigation confirmation
+        # 6. Click Submit and wait for YARA to redirect to /downloads
         print("🚀 Submitting Listing Issues V2 job...")
         submit_btn = page.locator("button:has-text('Submit'), button[type='submit']").first
         submit_btn.click()
 
-        # Wait up to 10s for network idle or redirect so the POST request finishes cleanly
+        try:
+            page.wait_for_url("**/downloads**", timeout=15000)
+        except Exception:
+            pass
+
         try:
             page.wait_for_load_state("networkidle", timeout=10000)
         except Exception:
@@ -206,29 +237,32 @@ def run_yara_listing_issues():
         page.wait_for_timeout(3000)
         print(f"📍 Post-submit URL: {page.url}")
 
-        # 7. Go to Downloads page and poll until the newest batch completes
-        print(f"📥 Navigating to Downloads page: {DOWNLOADS_URL}")
-        page.goto(DOWNLOADS_URL, wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(3000)
+        if "/downloads" not in page.url:
+            print(f"📥 Navigating to Downloads page: {DOWNLOADS_URL}")
+            page.goto(DOWNLOADS_URL, wait_until="networkidle", timeout=60000)
+            page.wait_for_timeout(3000)
 
+        # 7. Poll until the newest batch completes
         max_wait_seconds = 900  # Wait up to 15 minutes
         poll_interval = 15
         elapsed = 0
         downloaded_path = None
         original_filename = None
 
-        row_pattern = re.compile(r"listing[- ]issues", re.IGNORECASE)
-
         while elapsed < max_wait_seconds:
-            target_row = page.locator("tr").filter(has_text=row_pattern).first
+            target_row = find_newest_batch_container(page)
 
-            if target_row.count() > 0:
-                row_text = " | ".join(target_row.inner_text().splitlines())
+            if target_row is not None:
+                row_text = " | ".join(line.strip() for line in target_row.inner_text().splitlines() if line.strip())
                 if "Completed" in row_text:
                     print(f"✅ Batch status is Completed! (Waited {elapsed}s) -> {row_text}")
 
-                    actions_cell = target_row.locator("td").last
-                    download_btn = actions_cell.locator("button, a, [role='button'], svg").first
+                    # Click the download button/link (last clickable element in the row)
+                    clickable = target_row.locator("a, button, [role='button']")
+                    if clickable.count() > 0:
+                        download_btn = clickable.last
+                    else:
+                        download_btn = target_row.locator("svg").last
 
                     with page.expect_download(timeout=120000) as download_info:
                         download_btn.click(force=True)
@@ -245,13 +279,17 @@ def run_yara_listing_issues():
                     print(f"⏳ Still processing ({elapsed}s elapsed)... [{row_text}]")
             else:
                 if elapsed in (0, 30):
-                    first_rows = page.locator("table tr").all_inner_texts()[:3]
-                    print(f"🔍 Visible table rows preview: {first_rows}")
+                    body_lines = [l.strip() for l in page.locator("body").inner_text().splitlines() if l.strip()][:15]
+                    print(f"🔍 Visible page lines preview: {body_lines}")
                 print(f"⏳ Waiting for batch row to appear ({elapsed}s elapsed)...")
 
             time.sleep(poll_interval)
             elapsed += poll_interval
             page.reload(wait_until="domcontentloaded", timeout=60000)
+            try:
+                page.wait_for_load_state("networkidle", timeout=10000)
+            except Exception:
+                pass
             page.wait_for_timeout(2000)
 
         browser.close()
