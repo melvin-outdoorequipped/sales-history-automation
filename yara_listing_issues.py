@@ -1,5 +1,6 @@
 import os
 import io
+import re
 import time
 import base64
 import pickle
@@ -107,6 +108,9 @@ def run_yara_listing_issues():
         )
         page = context.new_page()
 
+        # Log any browser alert/confirm dialogs
+        page.on("dialog", lambda dialog: (print(f"⚠️ Dialog appeared: {dialog.message}"), dialog.accept()))
+
         # 1. Navigate to tool URL
         print(f"🌐 Opening {TOOL_URL}...")
         page.goto(TOOL_URL, wait_until="domcontentloaded", timeout=60000)
@@ -177,7 +181,8 @@ def run_yara_listing_issues():
             end_el.click()
             end_el.press("Control+a")
             end_el.type(end_date_str, delay=30)
-        print(f"✅ Set Start Date ({START_DATE}) and End Date ({end_date_str}).")
+            end_el.press("Tab")
+        print(f"✅ Set Start Date ({START_DATE}) and End Date ({end_date_str}) [input type: {start_type}].")
 
         # 5. Check all 9 issue checkboxes
         checkboxes = page.locator("input[type='checkbox']")
@@ -188,16 +193,23 @@ def run_yara_listing_issues():
             if not cb.is_checked():
                 cb.check(force=True)
 
-        # 6. Click Submit
+        # 6. Click Submit and wait for network/navigation confirmation
         print("🚀 Submitting Listing Issues V2 job...")
         submit_btn = page.locator("button:has-text('Submit'), button[type='submit']").first
         submit_btn.click()
-        page.wait_for_timeout(4000)
 
-        # 7. Go to Downloads page and poll until the newest 'listing-issues-v2' batch completes
+        # Wait up to 10s for network idle or redirect so the POST request finishes cleanly
+        try:
+            page.wait_for_load_state("networkidle", timeout=10000)
+        except Exception:
+            pass
+        page.wait_for_timeout(3000)
+        print(f"📍 Post-submit URL: {page.url}")
+
+        # 7. Go to Downloads page and poll until the newest batch completes
         print(f"📥 Navigating to Downloads page: {DOWNLOADS_URL}")
         page.goto(DOWNLOADS_URL, wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(2000)
+        page.wait_for_timeout(3000)
 
         max_wait_seconds = 900  # Wait up to 15 minutes
         poll_interval = 15
@@ -205,13 +217,15 @@ def run_yara_listing_issues():
         downloaded_path = None
         original_filename = None
 
+        row_pattern = re.compile(r"listing[- ]issues", re.IGNORECASE)
+
         while elapsed < max_wait_seconds:
-            target_row = page.locator("tr:has-text('listing-issues-v2')").first
+            target_row = page.locator("tr").filter(has_text=row_pattern).first
 
             if target_row.count() > 0:
-                row_text = target_row.inner_text()
+                row_text = " | ".join(target_row.inner_text().splitlines())
                 if "Completed" in row_text:
-                    print(f"✅ Batch status is Completed! (Waited {elapsed}s)")
+                    print(f"✅ Batch status is Completed! (Waited {elapsed}s) -> {row_text}")
 
                     actions_cell = target_row.locator("td").last
                     download_btn = actions_cell.locator("button, a, [role='button'], svg").first
@@ -228,8 +242,11 @@ def run_yara_listing_issues():
                 elif "Failed" in row_text or "Error" in row_text:
                     raise RuntimeError(f"❌ YARA batch failed! Row details: {row_text}")
                 else:
-                    print(f"⏳ Still processing ({elapsed}s elapsed)... refreshing status...")
+                    print(f"⏳ Still processing ({elapsed}s elapsed)... [{row_text}]")
             else:
+                if elapsed in (0, 30):
+                    first_rows = page.locator("table tr").all_inner_texts()[:3]
+                    print(f"🔍 Visible table rows preview: {first_rows}")
                 print(f"⏳ Waiting for batch row to appear ({elapsed}s elapsed)...")
 
             time.sleep(poll_interval)
