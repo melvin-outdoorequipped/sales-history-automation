@@ -32,8 +32,8 @@ AGENT_FILTER = os.environ.get("AGENT_FILTER", "").strip()
 # Safety & Priority Settings
 ONLY_TODAY = True          # Only run tasks assigned or due TODAY (PHT)
 MAX_TASKS_PER_RUN = 15     # Hard cap per run to avoid burst traffic on Basecamp/YARA
-MIN_DELAY_SEC = 3.0        # Minimum human-like pause between Basecamp requests
-MAX_DELAY_SEC = 6.0        # Maximum human-like pause between Basecamp requests
+MIN_DELAY_SEC = 1.5        # Safe human-like pause between Basecamp requests
+MAX_DELAY_SEC = 3.0        # Safe human-like pause between Basecamp requests
 
 PHT = timezone(timedelta(hours=8))
 
@@ -79,7 +79,7 @@ def get_google_services():
 def fetch_basecamp_verification_code(gmail_service, sent_after_epoch, timeout_sec=120):
     """
     Polls Gmail for 'Your Basecamp 5 verification code' and extracts the exact
-    6-character alphanumeric code (e.g. DAGZHV) from the newest message in the thread.
+    6-character alphanumeric code (e.g. DAGZHV) from the newest message.
     """
     profile = gmail_service.users().getProfile(userId="me").execute()
     print(f"📧 Checking Gmail ({profile.get('emailAddress')}) for Basecamp verification code...")
@@ -101,12 +101,10 @@ def fetch_basecamp_verification_code(gmail_service, sent_after_epoch, timeout_se
                 msg = gmail_service.users().messages().get(userId="me", id=msg_meta["id"], format="full").execute()
                 internal_date_sec = int(msg.get("internalDate", 0)) / 1000.0
 
-                # Only accept emails received at or after this login attempt
                 if internal_date_sec < (sent_after_epoch - 20):
                     continue
 
                 snippet = msg.get("snippet", "")
-                # Exact match for: "Please enter this 6-character verification code in Basecamp. DAGZHV"
                 match = re.search(
                     r"verification code in Basecamp\.?\s*([A-Z0-9]{6})\b",
                     snippet,
@@ -119,7 +117,7 @@ def fetch_basecamp_verification_code(gmail_service, sent_after_epoch, timeout_se
         except Exception as e:
             raise RuntimeError(f"🛑 Error reading Gmail: {e}")
 
-        time.sleep(5)
+        time.sleep(4)
 
     raise TimeoutError("🛑 Timed out waiting 120s for Basecamp verification code email in Gmail.")
 
@@ -304,7 +302,7 @@ def extract_upcs_from_dd(xlsx_path, target_col_letter):
 def login_basecamp_once(page, gmail_service):
     """
     Logs into Basecamp ONCE per run. If Basecamp triggers email device verification,
-    automatically reads the 6-digit code from Gmail and completes verification.
+    automatically reads the 6-character code from Gmail and completes verification.
     """
     bc_email = os.environ.get("BASECAMP_EMAIL", "").strip()
     bc_pass = os.environ.get("BASECAMP_PASSWORD", "").strip()
@@ -313,14 +311,14 @@ def login_basecamp_once(page, gmail_service):
 
     print("🔐 Signing into Basecamp (single session login)...")
     page.goto("https://launchpad.37signals.com/signin", wait_until="domcontentloaded", timeout=60000)
-    human_pause(2.0, 3.5)
+    human_pause(1.0, 2.0)
 
     email_locator = page.locator("input#username, input[name='username'], input[type='email']").first
     password_locator = page.locator("input[type='password']").first
 
     if email_locator.is_visible():
         email_locator.fill(bc_email)
-        human_pause(0.8, 1.5)
+        human_pause(0.5, 1.0)
         if not password_locator.is_visible():
             next_btn = page.get_by_role("button", name="Next")
             if next_btn.is_visible():
@@ -330,7 +328,7 @@ def login_basecamp_once(page, gmail_service):
 
     password_locator.wait_for(state="visible", timeout=15000)
     password_locator.fill(bc_pass)
-    human_pause(0.8, 1.5)
+    human_pause(0.5, 1.0)
 
     login_sent_epoch = time.time()
     login_btn = page.get_by_role("button", name="Log in")
@@ -339,15 +337,15 @@ def login_basecamp_once(page, gmail_service):
     else:
         page.locator("button[type='submit'], input[type='submit']").first.click()
 
-    page.wait_for_timeout(4500)
+    page.wait_for_timeout(3500)
 
-    # Handle 37signals new-device email verification automatically via Gmail
     if "email_verification" in page.url:
-        code = fetch_basecamp_verification_code(gmail_service, login_sent_epoch, timeout_sec=90)
-        code_input = page.locator("input[type='text'], input[type='number'], input[name*='code' i]").first
+        code = fetch_basecamp_verification_code(gmail_service, login_sent_epoch, timeout_sec=120)
+        code_input = page.locator("input[type='text'], input[name*='code' i]").first
         code_input.wait_for(state="visible", timeout=10000)
-        code_input.fill(code)
-        human_pause(0.8, 1.5)
+        code_input.click()
+        page.keyboard.type(code, delay=100)
+        human_pause(0.5, 1.0)
 
         submit_btn = page.locator("button[type='submit'], input[type='submit']").first
         if submit_btn.is_visible():
@@ -355,7 +353,7 @@ def login_basecamp_once(page, gmail_service):
         else:
             code_input.press("Enter")
 
-        page.wait_for_timeout(4500)
+        page.wait_for_timeout(3500)
 
     if "launchpad.37signals.com" in page.url:
         snippet = page.locator("body").inner_text()[:250].replace("\n", " ")
@@ -367,7 +365,7 @@ def login_basecamp_once(page, gmail_service):
     print("✅ Basecamp session verified!")
 
 
-def download_basecamp_xlsx(page, task):
+def download_basecamp_xlsx(page):
     """Finds and downloads the latest .xlsx attachment on a Basecamp To-do page."""
     candidates = page.locator(
         "a[href*='.xlsx' i], "
@@ -419,7 +417,6 @@ def parse_basecamp_po_details(page, task):
 
     body_text = page.locator("body").inner_text()
 
-    # 1. Detect Column Letter (e.g., "Column KW" or "column H")
     col_matches = re.findall(r"\bColumn\s+([A-Z]{1,3})\b", body_text, flags=re.IGNORECASE)
     if not col_matches and task["remarks"]:
         col_matches = re.findall(r"\bColumn\s+([A-Z]{1,3})\b", task["remarks"], flags=re.IGNORECASE)
@@ -429,12 +426,10 @@ def parse_basecamp_po_details(page, task):
 
     target_col = col_matches[-1].upper()
 
-    # 2. Detect PO # (e.g., "PO #: FASICS121526" or "PO FASICS121526")
     po_matches = re.findall(r"\bPO\s*#?:?\s*([A-Z0-9_-]{5,})\b", body_text, flags=re.IGNORECASE)
     po_number = po_matches[-1].upper() if po_matches else f"TODO-{task['todo_id']}"
 
-    # 3. Download the latest .xlsx DD attachment on the thread
-    dd_path, dd_filename = download_basecamp_xlsx(page, task)
+    dd_path, dd_filename = download_basecamp_xlsx(page)
     if not dd_path:
         print(f"⚠️ No .xlsx DD attachment found on Basecamp thread {task['todo_id']}. Skipping.")
         return None
@@ -455,14 +450,14 @@ def login_yara_once(page):
         raise ValueError("❌ YARA_EMAIL / YARA_PASSWORD secrets are missing!")
 
     page.goto(LL_TOOL_URL, wait_until="domcontentloaded", timeout=60000)
-    human_pause(2.0, 3.0)
+    human_pause(1.0, 2.0)
     if page.locator("input[type='password']").is_visible():
         print("🔐 Signing into YARA (single session login)...")
         page.locator("input[type='email'], input[name='email'], input[type='text']").first.fill(email)
         page.locator("input[type='password']").first.fill(password)
         page.locator("button[type='submit'], button:has-text('Sign In'), button:has-text('Login')").first.click()
         page.locator("input[type='password']").wait_for(state="detached", timeout=30000)
-        human_pause(1.5, 2.5)
+        human_pause(1.0, 1.5)
         print("✅ YARA session verified!")
 
 
@@ -470,7 +465,7 @@ def submit_yara_upc_tool(page, tool_url, tool_label, import_name, upc_list):
     """Submits UPC list to either Listing Loader V2 or Add Product V2."""
     print(f"🚀 Submitting to {tool_label} | Import Name: '{import_name}' | UPCs: {len(upc_list)}")
     page.goto(tool_url, wait_until="domcontentloaded", timeout=60000)
-    human_pause(2.0, 3.5)
+    human_pause(1.0, 2.0)
 
     if page.locator("input[type='password']").is_visible():
         raise RuntimeError("🛑 YARA session expired mid-run—halting safely without re-login loop.")
@@ -486,15 +481,15 @@ def submit_yara_upc_tool(page, tool_url, tool_label, import_name, upc_list):
     textarea.fill("\n".join(upc_list))
 
     page.locator("button:has-text('Submit'), button[type='submit']").first.click()
-    human_pause(3.5, 5.0)
+    human_pause(2.0, 3.0)
 
 
 def wait_and_download_yara_batch(page, import_name):
-    """Polls YARA Downloads page until the batch matching import_name completes, then downloads it."""
+    """Polls YARA Downloads page every 6 seconds until the batch matching import_name completes."""
     page.goto(DOWNLOADS_URL, wait_until="domcontentloaded", timeout=60000)
-    human_pause(3.0, 4.5)
+    human_pause(1.5, 2.5)
 
-    max_wait = 900
+    max_wait = 600
     elapsed = 0
     while elapsed < max_wait:
         row = page.locator("tr, [role='row'], div").filter(has_text=import_name).filter(
@@ -511,14 +506,14 @@ def wait_and_download_yara_batch(page, import_name):
                 dl = dl_info.value
                 local_path = f"/tmp/{dl.suggested_filename}"
                 dl.save_as(local_path)
+                print(f"📦 Downloaded YARA result for '{import_name}': {dl.suggested_filename}")
                 return local_path, dl.suggested_filename
             elif "Failed" in txt or "Error" in txt:
                 raise RuntimeError(f"❌ YARA batch failed for '{import_name}': {txt}")
 
-        time.sleep(15)
-        elapsed += 15
+        time.sleep(6)
+        elapsed += 6
         page.reload(wait_until="domcontentloaded", timeout=60000)
-        human_pause(2.0, 3.0)
 
     raise TimeoutError(f"❌ Timed out waiting for YARA batch: {import_name}")
 
@@ -586,11 +581,15 @@ def run_po_yara_pipeline():
                     continue
 
                 base_label = f"{task['agent']} - {po_info['po_number']} - {task['brand']}"
-                ll_import_name = f"{base_label} [LL]"
-                ap_import_name = f"{base_label} [AP]"
+                # Keep YARA Import Name <= 20 chars so YARA never truncates the prefix
+                ll_import_name = f"LL-{po_info['po_number']}"[:20]
+                ap_import_name = f"AP-{po_info['po_number']}"[:20]
 
-                # 1. Run Listing Loader V2
+                # 1. Submit BOTH YARA tools back-to-back so YARA processes them in parallel
                 submit_yara_upc_tool(page, LL_TOOL_URL, "Listing Loader V2", ll_import_name, upcs)
+                submit_yara_upc_tool(page, AP_TOOL_URL, "Add Product V2", ap_import_name, upcs)
+
+                # 2. Download & upload Listing Loader V2
                 ll_path, ll_orig_name = wait_and_download_yara_batch(page, ll_import_name)
                 upload_labeled_file_to_drive(
                     drive_service,
@@ -599,8 +598,7 @@ def run_po_yara_pipeline():
                     f"{base_label}_{ll_orig_name}",
                 )
 
-                # 2. Run Add Product V2 (Product ID Type = UPC)
-                submit_yara_upc_tool(page, AP_TOOL_URL, "Add Product V2", ap_import_name, upcs)
+                # 3. Download & upload Add Product V2
                 ap_path, ap_orig_name = wait_and_download_yara_batch(page, ap_import_name)
                 upload_labeled_file_to_drive(
                     drive_service,
