@@ -7,8 +7,9 @@ import random
 import base64
 import pickle
 import openpyxl
+import httplib2
 from datetime import datetime, timezone, timedelta
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
@@ -20,6 +21,7 @@ TRACKER_SHEET_NAME = "Copy of Task Masterlist - Operations"
 LISTING_LOADER_FOLDER_ID = "1_v_AhjYeMMya5f0_OYJoPnv3nYeKZ0f5"
 ADD_PRODUCT_FOLDER_ID = "1J_EXklQzEzfN9lv5478Lr6A2lP1DHtMp"
 STATE_FILE_NAME = "_yara_po_processed_state.json"
+SESSION_FILE_NAME = "_yara_basecamp_session.json"
 
 YARA_BASE_URL = "https://yara.outdoorequippedservice.com"
 LL_TOOL_URL = f"{YARA_BASE_URL}/tools/listing-loader-v2"
@@ -36,6 +38,15 @@ MIN_DELAY_SEC = 1.5        # Safe human-like pause between Basecamp requests
 MAX_DELAY_SEC = 3.0        # Safe human-like pause between Basecamp requests
 
 PHT = timezone(timedelta(hours=8))
+
+# Controls we must never click on YARA Downloads page: delete/trash, refresh/re-run, and view (eye) icon
+DELETE_HINT = re.compile(
+    r"delete|trash|remove|destroy|text-red|danger"
+    r"|refresh|rotate|retry|rerun|re-run|reprocess|sync|redo"
+    r"|lucide-eye|fa-eye|\beye\b|bi-eye",
+    re.IGNORECASE,
+)
+DOWNLOAD_HINT = re.compile(r"download|export|\.csv|\.xlsx|file-down|arrow-down", re.IGNORECASE)
 
 
 def human_pause(min_sec=MIN_DELAY_SEC, max_sec=MAX_DELAY_SEC):
@@ -74,6 +85,49 @@ def get_google_services():
     sheets_service = build("sheets", "v4", credentials=creds)
     gmail_service = build("gmail", "v1", credentials=creds)
     return drive_service, sheets_service, gmail_service
+
+
+def load_drive_json(drive_service, filename):
+    """Loads a JSON helper file (state or saved cookies) from the Listing Loader Drive folder."""
+    query = f"name='{filename}' and '{LISTING_LOADER_FOLDER_ID}' in parents and trashed=false"
+    res = drive_service.files().list(
+        q=query,
+        fields="files(id, name)",
+        supportsAllDrives=True,
+        includeItemsFromAllDrives=True,
+    ).execute()
+    files = res.get("files", [])
+    if not files:
+        return None, None
+    file_id = files[0]["id"]
+    raw = drive_service.files().get_media(fileId=file_id).execute().decode("utf-8")
+    try:
+        return file_id, json.loads(raw)
+    except Exception:
+        return file_id, None
+
+
+def save_drive_json(drive_service, file_id, filename, data_dict):
+    """Saves or updates a JSON helper file in the Listing Loader Drive folder."""
+    media = MediaIoBaseUpload(
+        io.BytesIO(json.dumps(data_dict, indent=2).encode("utf-8")),
+        mimetype="application/json",
+    )
+    if file_id:
+        drive_service.files().update(
+            fileId=file_id,
+            media_body=media,
+            supportsAllDrives=True,
+        ).execute()
+        return file_id
+    else:
+        created = drive_service.files().create(
+            body={"name": filename, "parents": [LISTING_LOADER_FOLDER_ID]},
+            media_body=media,
+            fields="id",
+            supportsAllDrives=True,
+        ).execute()
+        return created.get("id")
 
 
 def fetch_basecamp_verification_code(gmail_service, sent_after_epoch, timeout_sec=120):
@@ -120,47 +174,6 @@ def fetch_basecamp_verification_code(gmail_service, sent_after_epoch, timeout_se
         time.sleep(4)
 
     raise TimeoutError("🛑 Timed out waiting 120s for Basecamp verification code email in Gmail.")
-
-
-def load_processed_state(drive_service):
-    query = f"name='{STATE_FILE_NAME}' and '{LISTING_LOADER_FOLDER_ID}' in parents and trashed=false"
-    res = drive_service.files().list(
-        q=query,
-        fields="files(id, name)",
-        supportsAllDrives=True,
-        includeItemsFromAllDrives=True,
-    ).execute()
-    files = res.get("files", [])
-    if not files:
-        return None, {}
-    file_id = files[0]["id"]
-    raw = drive_service.files().get_media(fileId=file_id).execute().decode("utf-8")
-    try:
-        return file_id, json.loads(raw)
-    except Exception:
-        return file_id, {}
-
-
-def save_processed_state(drive_service, file_id, state_dict):
-    media = MediaIoBaseUpload(
-        io.BytesIO(json.dumps(state_dict, indent=2).encode("utf-8")),
-        mimetype="application/json",
-    )
-    if file_id:
-        drive_service.files().update(
-            fileId=file_id,
-            media_body=media,
-            supportsAllDrives=True,
-        ).execute()
-        return file_id
-    else:
-        created = drive_service.files().create(
-            body={"name": STATE_FILE_NAME, "parents": [LISTING_LOADER_FOLDER_ID]},
-            media_body=media,
-            fields="id",
-            supportsAllDrives=True,
-        ).execute()
-        return created.get("id")
 
 
 def get_pending_tracker_tasks(sheets_service):
@@ -305,11 +318,21 @@ def extract_upcs_from_dd(xlsx_path, target_col_letter):
     return extracted_upcs
 
 
-def login_basecamp_once(page, gmail_service):
+def ensure_basecamp_session(context, page, gmail_service, drive_service, session_file_id, had_saved_session):
     """
-    Logs into Basecamp ONCE per run. If Basecamp triggers email device verification,
-    automatically reads the 6-character code from Gmail and completes verification.
+    Tests if saved Basecamp cookies are still active. If active, skips login & 2FA completely!
+    If expired or missing, signs in once, auto-verifies via Gmail if needed, and saves the
+    refreshed cookies back to Google Drive for future runs.
     """
+    if had_saved_session:
+        print("🍪 Testing saved Basecamp session cookies...")
+        page.goto("https://3.basecamp.com/", wait_until="domcontentloaded", timeout=60000)
+        human_pause(1.5, 2.5)
+        if "launchpad.37signals.com" not in page.url and not page.locator("input[type='password']").is_visible():
+            print("✅ Saved Basecamp session active! Skipped login & email verification.")
+            return session_file_id
+        print("🔄 Saved Basecamp session expired—refreshing login once...")
+
     bc_email = os.environ.get("BASECAMP_EMAIL", "").strip()
     bc_pass = os.environ.get("BASECAMP_PASSWORD", "").strip()
     if not bc_email or not bc_pass:
@@ -368,7 +391,10 @@ def login_basecamp_once(page, gmail_service):
             f"Page says: {snippet}"
         )
 
-    print("✅ Basecamp session verified!")
+    storage_state = context.storage_state()
+    session_file_id = save_drive_json(drive_service, session_file_id, SESSION_FILE_NAME, storage_state)
+    print("✅ Basecamp session verified and cookies saved to Drive for future runs!")
+    return session_file_id
 
 
 def download_basecamp_dd_xlsx(page):
@@ -400,17 +426,14 @@ def download_basecamp_dd_xlsx(page):
         if ".xlsx" not in combined_info:
             continue
 
-        # Skip Masterlist and output/result spreadsheets
         if any(bad in combined_info for bad in ("masterlist", "ll result", "listing loader")):
             continue
 
-        # Prioritize files explicitly labeled with 'DD' (e.g. "Full DD 06.16.26.xlsx")
         if re.search(r"\bdd\b", combined_info):
             dd_links.append(link)
         else:
             other_valid_links.append(link)
 
-    # Check DD-named links first (newest first), then fallback non-masterlist .xlsx links
     ordered_links = list(reversed(dd_links)) + list(reversed(other_valid_links))
 
     for link in ordered_links:
@@ -479,7 +502,7 @@ def parse_basecamp_po_details(page, task):
 
 
 def login_yara_once(page):
-    """Logs into YARA once at the start of the pipeline."""
+    """Logs into YARA if not already authenticated via saved session state."""
     email = os.environ.get("YARA_EMAIL", "").strip()
     password = os.environ.get("YARA_PASSWORD", "").strip()
     if not email or not password:
@@ -520,63 +543,166 @@ def submit_yara_upc_tool(page, tool_url, tool_label, import_name, upc_list):
     human_pause(2.0, 3.0)
 
 
+def find_yara_batch_row(page, import_name):
+    """Finds the newest download row/card matching import_name across <tr>, [role='row'], or <div> cards."""
+    row_pattern = re.compile(re.escape(import_name), re.IGNORECASE)
+    status_pattern = re.compile(r"(Completed|Processing|Pending|Queued|Failed|Error)", re.IGNORECASE)
+
+    for selector in ["tr", "[role='row']"]:
+        loc = page.locator(selector).filter(has_text=row_pattern)
+        if loc.count() > 0:
+            return loc.first
+
+    div_rows = page.locator("div").filter(has_text=row_pattern).filter(has_text=status_pattern)
+    count = div_rows.count()
+    if count > 0:
+        for i in range(count - 1, -1, -1):
+            candidate = div_rows.nth(i)
+            if len(candidate.inner_text()) < 600:
+                return candidate
+
+    return None
+
+
+def try_download_from_yara_row(page, row):
+    """
+    Safely inspects all clickable controls and bare <svg> icons inside a completed YARA row,
+    skipping delete/refresh/eye icons, and clicks candidates until one triggers a download.
+    """
+    loc = row.locator("a, button, [role='button'], svg, [onclick], .cursor-pointer")
+    n = loc.count()
+    candidates = []
+
+    for i in range(n):
+        el = loc.nth(i)
+        try:
+            meta = el.evaluate(
+                """e => {
+                    const p = e.closest('a,button,[role=button],[onclick],.cursor-pointer') || e.parentElement;
+                    const pa = p ? [
+                        p.tagName,
+                        p.getAttribute('title') || '',
+                        p.getAttribute('aria-label') || '',
+                        p.getAttribute('href') || '',
+                        (p.getAttribute('class') || '')
+                    ].join(' ') : '';
+                    return [e.tagName, pa, e.outerHTML].join(' | ');
+                }"""
+            )
+        except Exception:
+            continue
+
+        is_delete = bool(DELETE_HINT.search(meta))
+        is_download = bool(DOWNLOAD_HINT.search(meta))
+        if not is_delete:
+            candidates.append({"el": el, "download": is_download})
+
+    ordered = (
+        [c for c in candidates if c["download"]]
+        + [c for c in candidates if not c["download"]]
+    )
+
+    for c in ordered:
+        try:
+            with page.expect_download(timeout=10000) as info:
+                c["el"].click(force=True)
+            return info.value
+        except PWTimeout:
+            continue
+        except Exception:
+            continue
+
+    return None
+
+
 def wait_and_download_yara_batch(page, import_name):
     """Polls YARA Downloads page every 6 seconds until the batch matching import_name completes."""
     page.goto(DOWNLOADS_URL, wait_until="domcontentloaded", timeout=60000)
+    try:
+        page.wait_for_load_state("networkidle", timeout=10000)
+    except Exception:
+        pass
     human_pause(1.5, 2.5)
 
     max_wait = 600
     elapsed = 0
     while elapsed < max_wait:
-        row = page.locator("tr, [role='row'], div").filter(has_text=import_name).filter(
-            has_text=re.compile(r"(Completed|Processing|Pending|Queued|Failed|Error)", re.IGNORECASE)
-        ).last
+        target_row = find_yara_batch_row(page, import_name)
 
-        if row.count() > 0:
-            txt = row.inner_text()
-            if "Completed" in txt:
-                clickable = row.locator("a, button, [role='button']")
-                btn = clickable.last if clickable.count() > 0 else row.locator("svg").last
-                with page.expect_download(timeout=120000) as dl_info:
-                    btn.click(force=True)
-                dl = dl_info.value
-                local_path = f"/tmp/{dl.suggested_filename}"
-                dl.save_as(local_path)
-                print(f"📦 Downloaded YARA result for '{import_name}': {dl.suggested_filename}")
-                return local_path, dl.suggested_filename
-            elif "Failed" in txt or "Error" in txt:
-                raise RuntimeError(f"❌ YARA batch failed for '{import_name}': {txt}")
+        if target_row is not None:
+            row_text = " | ".join(line.strip() for line in target_row.inner_text().splitlines() if line.strip())
+            if "Completed" in row_text:
+                print(f"✅ Batch '{import_name}' Completed! Downloading...")
+                download = try_download_from_yara_row(page, target_row)
+                if download is None:
+                    raise RuntimeError(f"❌ Batch '{import_name}' completed, but no icon triggered a file download.")
+
+                local_path = f"/tmp/{download.suggested_filename}"
+                download.save_as(local_path)
+                print(f"📦 Downloaded YARA result for '{import_name}': {download.suggested_filename}")
+                return local_path, download.suggested_filename
+            elif "Failed" in row_text or "Error" in row_text:
+                raise RuntimeError(f"❌ YARA batch failed for '{import_name}': {row_text}")
 
         time.sleep(6)
         elapsed += 6
         page.reload(wait_until="domcontentloaded", timeout=60000)
+        try:
+            page.wait_for_load_state("networkidle", timeout=10000)
+        except Exception:
+            pass
 
     raise TimeoutError(f"❌ Timed out waiting for YARA batch: {import_name}")
+
+
+def execute_resumable(request, max_attempts=6):
+    response = None
+    attempt = 0
+    while response is None:
+        try:
+            _, response = request.next_chunk(num_retries=5)
+        except (OSError, httplib2.HttpLib2Error) as e:
+            attempt += 1
+            if attempt > max_attempts:
+                raise
+            wait = min(2 ** attempt, 30)
+            print(f"⚠️ Drive connection problem ({type(e).__name__}); retry {attempt}/{max_attempts} in {wait}s...")
+            time.sleep(wait)
+    return response
 
 
 def upload_labeled_file_to_drive(drive_service, local_path, folder_id, labeled_name):
     with open(local_path, "rb") as f:
         data = f.read()
 
-    mimetype = (
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        if labeled_name.lower().endswith(".xlsx")
-        else "text/csv"
-    )
+    if labeled_name.lower().endswith(".csv"):
+        data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        mimetype = "text/csv"
+    elif labeled_name.lower().endswith(".xlsx"):
+        mimetype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    else:
+        mimetype = "application/octet-stream"
+
     media = MediaIoBaseUpload(io.BytesIO(data), mimetype=mimetype, chunksize=8 * 1024 * 1024, resumable=True)
 
-    drive_service.files().create(
-        body={"name": labeled_name, "parents": [folder_id]},
-        media_body=media,
-        fields="id",
-        supportsAllDrives=True,
-    ).execute()
+    execute_resumable(
+        drive_service.files().create(
+            body={"name": labeled_name, "parents": [folder_id]},
+            media_body=media,
+            fields="id",
+            supportsAllDrives=True,
+        )
+    )
     print(f"✅ Uploaded to Drive Hub: {labeled_name}")
 
 
 def run_po_yara_pipeline():
     drive_service, sheets_service, gmail_service = get_google_services()
-    state_file_id, processed_state = load_processed_state(drive_service)
+    state_file_id, processed_state = load_drive_json(drive_service, STATE_FILE_NAME)
+    if processed_state is None:
+        processed_state = {}
+
+    session_file_id, saved_storage_state = load_drive_json(drive_service, SESSION_FILE_NAME)
 
     tasks = get_pending_tracker_tasks(sheets_service)
     prio_count = sum(1 for t in tasks if t["is_today_prio"])
@@ -586,19 +712,39 @@ def run_po_yara_pipeline():
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            accept_downloads=True,
-            viewport={"width": 1440, "height": 900},
-            user_agent=(
+        context_kwargs = {
+            "accept_downloads": True,
+            "viewport": {"width": 1440, "height": 900},
+            "user_agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             ),
-        )
+        }
+        if saved_storage_state:
+            context_kwargs["storage_state"] = saved_storage_state
+
+        context = browser.new_context(**context_kwargs)
         page = context.new_page()
 
-        # Authenticate ONCE per service at startup (with auto-Gmail 2FA for Basecamp)
+        # Never auto-accept a delete confirmation dialog
+        def handle_dialog(dialog):
+            if re.search(r"delete|remove|trash", dialog.message, re.IGNORECASE):
+                dialog.dismiss()
+            else:
+                dialog.accept()
+
+        page.on("dialog", handle_dialog)
+
+        # Verify Basecamp session (uses saved cookies if valid, otherwise logs in + saves cookies)
+        session_file_id = ensure_basecamp_session(
+            context,
+            page,
+            gmail_service,
+            drive_service,
+            session_file_id,
+            had_saved_session=bool(saved_storage_state),
+        )
         login_yara_once(page)
-        login_basecamp_once(page, gmail_service)
 
         for task in tasks:
             try:
@@ -617,7 +763,6 @@ def run_po_yara_pipeline():
                     continue
 
                 base_label = f"{task['agent']} - {po_info['po_number']} - {task['brand']}"
-                # Keep YARA Import Name <= 20 chars so YARA never truncates the prefix
                 ll_import_name = f"LL-{po_info['po_number']}"[:20]
                 ap_import_name = f"AP-{po_info['po_number']}"[:20]
 
@@ -650,7 +795,7 @@ def run_po_yara_pipeline():
                     "upc_count": len(upcs),
                     "processed_at": datetime.now(PHT).strftime("%Y-%m-%d %H:%M:%S PHT"),
                 }
-                state_file_id = save_processed_state(drive_service, state_file_id, processed_state)
+                state_file_id = save_drive_json(drive_service, state_file_id, STATE_FILE_NAME, processed_state)
 
             except RuntimeError as auth_err:
                 print(str(auth_err))
@@ -658,6 +803,13 @@ def run_po_yara_pipeline():
             except Exception as task_err:
                 print(f"⚠️ Error processing To-do {task['todo_id']} ({task['brand']}): {task_err}")
                 continue
+
+        # Save latest cookies at end of run to keep Basecamp & YARA sessions fresh
+        try:
+            latest_state = context.storage_state()
+            save_drive_json(drive_service, session_file_id, SESSION_FILE_NAME, latest_state)
+        except Exception:
+            pass
 
         browser.close()
 
