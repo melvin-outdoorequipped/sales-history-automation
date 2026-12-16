@@ -38,7 +38,7 @@ def get_google_services():
         raise ValueError("❌ GOOGLE_TOKEN_PICKLE_B64 environment variable is missing!")
 
     creds = pickle.loads(base64.b64decode(token_b64))
-    if not creds.valid and creds.expired and creds.refresh_token:
+    if creds.valid is False and creds.expired and creds.refresh_token:
         creds.refresh(Request())
 
     drive_service = build("drive", "v3", credentials=creds)
@@ -48,7 +48,12 @@ def get_google_services():
 
 def load_processed_state(drive_service):
     query = f"name='{STATE_FILE_NAME}' and '{LISTING_LOADER_FOLDER_ID}' in parents and trashed=false"
-    res = drive_service.files().list(q=query, fields="files(id, name)", supportsAllDrives=True, includeItemsFromAllDrives=True).execute()
+    res = drive_service.files().list(
+        q=query,
+        fields="files(id, name)",
+        supportsAllDrives=True,
+        includeItemsFromAllDrives=True,
+    ).execute()
     files = res.get("files", [])
     if not files:
         return None, {}
@@ -61,16 +66,25 @@ def load_processed_state(drive_service):
 
 
 def save_processed_state(drive_service, file_id, state_dict):
-    media = MediaIoBaseUpload(io.BytesIO(json.dumps(state_dict, indent=2).encode("utf-8")), mimetype="application/json")
+    media = MediaIoBaseUpload(
+        io.BytesIO(json.dumps(state_dict, indent=2).encode("utf-8")),
+        mimetype="application/json",
+    )
     if file_id:
-        drive_service.files().update(fileId=file_id, media_body=media, supportsAllDrives=True).execute()
+        drive_service.files().update(
+            fileId=file_id,
+            media_body=media,
+            supportsAllDrives=True,
+        ).execute()
+        return file_id
     else:
-        drive_service.files().create(
+        created = drive_service.files().create(
             body={"name": STATE_FILE_NAME, "parents": [LISTING_LOADER_FOLDER_ID]},
             media_body=media,
             fields="id",
-            supportsAllDrives=True
+            supportsAllDrives=True,
         ).execute()
+        return created.get("id")
 
 
 def get_pending_tracker_tasks(sheets_service):
@@ -86,7 +100,7 @@ def get_pending_tracker_tasks(sheets_service):
     range_name = f"'{TRACKER_SHEET_NAME}'!A2:M"
     result = sheets_service.spreadsheets().values().get(
         spreadsheetId=TRACKER_SPREADSHEET_ID,
-        range=range_name
+        range=range_name,
     ).execute()
     rows = result.get("values", [])
 
@@ -171,7 +185,6 @@ def extract_upcs_from_dd(xlsx_path, target_col_letter):
             if raw_upc is None or flag_val is None:
                 continue
 
-            # Check if PO column has an order quantity > 0 or non-empty marker
             flag_str = str(flag_val).strip()
             if not flag_str or flag_str in ("0", "0.0", "-", "N/A", "FALSE", "False"):
                 continue
@@ -181,7 +194,6 @@ def extract_upcs_from_dd(xlsx_path, target_col_letter):
             except ValueError:
                 pass
 
-            # Clean UPC string (preserve leading zeros, strip .0 if float)
             upc_clean = re.sub(r"\.0$", "", str(raw_upc).strip())
             if upc_clean and upc_clean not in extracted_upcs:
                 extracted_upcs.append(upc_clean)
@@ -193,6 +205,40 @@ def extract_upcs_from_dd(xlsx_path, target_col_letter):
     return extracted_upcs
 
 
+def login_basecamp_if_needed(page):
+    """Handles Basecamp's 2-step login screen (Email -> Next -> Password -> Log in)."""
+    email_locator = page.locator("input#username, input[name='username'], input[type='email']").first
+    password_locator = page.locator("input[type='password']").first
+
+    if email_locator.is_visible() or password_locator.is_visible():
+        bc_email = os.environ.get("BASECAMP_EMAIL", "").strip()
+        bc_pass = os.environ.get("BASECAMP_PASSWORD", "").strip()
+        if not bc_email or not bc_pass:
+            raise ValueError("❌ BASECAMP_EMAIL / BASECAMP_PASSWORD secrets are missing!")
+
+        print("🔐 Signing into Basecamp...")
+        if email_locator.is_visible():
+            email_locator.fill(bc_email)
+            if not password_locator.is_visible():
+                next_btn = page.get_by_role("button", name="Next")
+                if next_btn.is_visible():
+                    next_btn.click()
+                else:
+                    page.locator("button[type='submit'], input[type='submit']").first.click()
+
+        password_locator.wait_for(state="visible", timeout=20000)
+        password_locator.fill(bc_pass)
+
+        login_btn = page.get_by_role("button", name="Log in")
+        if login_btn.is_visible():
+            login_btn.click()
+        else:
+            page.locator("button[type='submit'], input[type='submit']").first.click()
+
+        password_locator.wait_for(state="hidden", timeout=30000)
+        page.wait_for_timeout(3000)
+
+
 def parse_basecamp_po_details(page, task):
     """
     Opens Basecamp To-do URL, extracts Column Letter, PO #, and downloads the DD .xlsx file.
@@ -201,19 +247,8 @@ def parse_basecamp_po_details(page, task):
     page.goto(task["bc_url"], wait_until="domcontentloaded", timeout=60000)
     page.wait_for_timeout(3000)
 
-    # Handle Basecamp login if needed
-    if page.locator("input[type='password'], input#username").count() > 0:
-        bc_email = os.environ.get("BASECAMP_EMAIL", "").strip()
-        bc_pass = os.environ.get("BASECAMP_PASSWORD", "").strip()
-        if not bc_email or not bc_pass:
-            raise ValueError("❌ BASECAMP_EMAIL / BASECAMP_PASSWORD secrets are missing!")
-        page.locator("input[type='email'], input#username, input[type='text']").first.fill(bc_email)
-        if page.locator("input[type='password']").count() == 0:
-            page.locator("button[type='submit'], input[type='submit']").first.click()
-            page.locator("input[type='password']").wait_for(state="visible", timeout=20000)
-        page.locator("input[type='password']").first.fill(bc_pass)
-        page.locator("button[type='submit'], input[type='submit']").first.click()
-        page.wait_for_timeout(4000)
+    # Handle Basecamp 2-step login if redirected to Launchpad
+    login_basecamp_if_needed(page)
 
     body_text = page.locator("body").inner_text()
 
@@ -338,14 +373,18 @@ def upload_labeled_file_to_drive(drive_service, local_path, folder_id, labeled_n
     with open(local_path, "rb") as f:
         data = f.read()
 
-    mimetype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" if labeled_name.lower().endswith(".xlsx") else "text/csv"
+    mimetype = (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        if labeled_name.lower().endswith(".xlsx")
+        else "text/csv"
+    )
     media = MediaIoBaseUpload(io.BytesIO(data), mimetype=mimetype, chunksize=8 * 1024 * 1024, resumable=True)
 
     drive_service.files().create(
         body={"name": labeled_name, "parents": [folder_id]},
         media_body=media,
         fields="id",
-        supportsAllDrives=True
+        supportsAllDrives=True,
     ).execute()
     print(f"✅ Uploaded to Drive Hub: {labeled_name}")
 
@@ -381,7 +420,6 @@ def run_po_yara_pipeline():
                 print(f"⚠️ 0 UPCs found in Column {po_info['target_col']} for {po_info['po_number']}.")
                 continue
 
-            # Clear Agent-first naming so every user sees their files immediately in Drive File Hub
             base_label = f"{task['agent']} - {po_info['po_number']} - {task['brand']}"
             ll_import_name = f"{base_label} [LL]"
             ap_import_name = f"{base_label} [AP]"
@@ -393,7 +431,7 @@ def run_po_yara_pipeline():
                 drive_service,
                 ll_path,
                 LISTING_LOADER_FOLDER_ID,
-                f"{base_label}_{ll_orig_name}"
+                f"{base_label}_{ll_orig_name}",
             )
 
             # 2. Run Add Product V2 (Product ID Type = UPC)
@@ -403,7 +441,7 @@ def run_po_yara_pipeline():
                 drive_service,
                 ap_path,
                 ADD_PRODUCT_FOLDER_ID,
-                f"{base_label}_{ap_orig_name}"
+                f"{base_label}_{ap_orig_name}",
             )
 
             processed_state[unique_key] = {
@@ -411,9 +449,9 @@ def run_po_yara_pipeline():
                 "po": po_info["po_number"],
                 "column": po_info["target_col"],
                 "upc_count": len(upcs),
-                "processed_at": datetime.now(PHT).strftime("%Y-%m-%d %H:%M:%S PHT")
+                "processed_at": datetime.now(PHT).strftime("%Y-%m-%d %H:%M:%S PHT"),
             }
-            save_processed_state(drive_service, state_file_id, processed_state)
+            state_file_id = save_processed_state(drive_service, state_file_id, processed_state)
 
         browser.close()
 
