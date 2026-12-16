@@ -2,6 +2,11 @@ name: YARA PO Listing Loader & Add Product
 
 on:
   workflow_dispatch:
+  repository_dispatch:
+    types: [task-assigned]
+  schedule:
+    # Runs every 20 minutes during PHT shift (7:00 AM - 10:40 PM PHT / 23:00 - 14:40 UTC), Mon-Sat
+    - cron: '*/20 23,0-14 * * 1-6'
 
 concurrency:
   group: yara-po-automation
