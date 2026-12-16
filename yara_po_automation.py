@@ -78,12 +78,14 @@ def get_google_services():
 
 def fetch_basecamp_verification_code(gmail_service, sent_after_epoch, timeout_sec=120):
     """
-    Polls Gmail (including Spam/Trash) for the Basecamp/37signals verification code
-    received after `sent_after_epoch`.
+    Polls Gmail for 'Your Basecamp 5 verification code' and extracts the exact
+    6-character alphanumeric code (e.g. DAGZHV) from the newest message in the thread.
     """
-    print("📧 Checking Gmail for Basecamp verification code...")
+    profile = gmail_service.users().getProfile(userId="me").execute()
+    print(f"📧 Checking Gmail ({profile.get('emailAddress')}) for Basecamp verification code...")
+
     deadline = time.time() + timeout_sec
-    query = '(37signals OR Basecamp OR "verification code" OR "verify your login") newer_than:1d'
+    query = 'subject:"Your Basecamp 5 verification code" OR from:support@basecamp.com'
 
     while time.time() < deadline:
         try:
@@ -91,33 +93,31 @@ def fetch_basecamp_verification_code(gmail_service, sent_after_epoch, timeout_se
                 userId="me",
                 q=query,
                 includeSpamTrash=True,
-                maxResults=10,
+                maxResults=5,
             ).execute()
             messages = res.get("messages", [])
+
             for msg_meta in messages:
                 msg = gmail_service.users().messages().get(userId="me", id=msg_meta["id"], format="full").execute()
                 internal_date_sec = int(msg.get("internalDate", 0)) / 1000.0
-                if internal_date_sec < (sent_after_epoch - 60):
+
+                # Only accept emails received at or after this login attempt
+                if internal_date_sec < (sent_after_epoch - 20):
                     continue
 
                 snippet = msg.get("snippet", "")
-                headers = msg.get("payload", {}).get("headers", [])
-                subject = next((h["value"] for h in headers if h["name"].lower() == "subject"), "")
-                sender = next((h["value"] for h in headers if h["name"].lower() == "from"), "")
-                combined = f"{subject} {snippet}"
-
-                # Match 6-8 digit numeric codes OR 6-8 char uppercase alphanumeric codes (e.g. A1B2C3)
-                code_match = re.search(r"\b(\d{6,8})\b", combined) or re.search(
-                    r"(?:code|verification)[:\s]+([A-Z0-9]{6,8})\b", combined, flags=re.IGNORECASE
+                # Exact match for: "Please enter this 6-character verification code in Basecamp. DAGZHV"
+                match = re.search(
+                    r"verification code in Basecamp\.?\s*([A-Z0-9]{6})\b",
+                    snippet,
+                    flags=re.IGNORECASE,
                 )
-                if code_match:
-                    code = code_match.group(1).strip()
-                    print(f"🔑 Found verification code '{code}' from '{sender}' (Subject: '{subject}')")
+                if match:
+                    code = match.group(1).upper()
+                    print(f"🔑 Found Basecamp verification code: {code}")
                     return code
         except Exception as e:
-            raise RuntimeError(
-                f"🛑 Could not read Gmail for Basecamp verification code (check Gmail API/scope): {e}"
-            )
+            raise RuntimeError(f"🛑 Error reading Gmail: {e}")
 
         time.sleep(5)
 
