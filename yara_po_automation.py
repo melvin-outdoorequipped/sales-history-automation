@@ -76,35 +76,43 @@ def get_google_services():
     return drive_service, sheets_service, gmail_service
 
 
-def fetch_basecamp_verification_code(gmail_service, sent_after_epoch, timeout_sec=90):
+def fetch_basecamp_verification_code(gmail_service, sent_after_epoch, timeout_sec=120):
     """
-    Polls Gmail for the 6-digit Basecamp/37signals email verification code
+    Polls Gmail (including Spam/Trash) for the Basecamp/37signals verification code
     received after `sent_after_epoch`.
     """
     print("📧 Checking Gmail for Basecamp verification code...")
     deadline = time.time() + timeout_sec
-    query = f"(from:37signals.com OR from:basecamp.com) newer_than:1d"
+    query = '(37signals OR Basecamp OR "verification code" OR "verify your login") newer_than:1d'
 
     while time.time() < deadline:
         try:
-            res = gmail_service.users().messages().list(userId="me", q=query, maxResults=5).execute()
+            res = gmail_service.users().messages().list(
+                userId="me",
+                q=query,
+                includeSpamTrash=True,
+                maxResults=10,
+            ).execute()
             messages = res.get("messages", [])
             for msg_meta in messages:
                 msg = gmail_service.users().messages().get(userId="me", id=msg_meta["id"], format="full").execute()
                 internal_date_sec = int(msg.get("internalDate", 0)) / 1000.0
-                if internal_date_sec < (sent_after_epoch - 15):
+                if internal_date_sec < (sent_after_epoch - 60):
                     continue
 
                 snippet = msg.get("snippet", "")
                 headers = msg.get("payload", {}).get("headers", [])
                 subject = next((h["value"] for h in headers if h["name"].lower() == "subject"), "")
+                sender = next((h["value"] for h in headers if h["name"].lower() == "from"), "")
                 combined = f"{subject} {snippet}"
 
-                # Extract 6-digit or 8-character verification code
-                code_match = re.search(r"\b(\d{6})\b", combined)
+                # Match 6-8 digit numeric codes OR 6-8 char uppercase alphanumeric codes (e.g. A1B2C3)
+                code_match = re.search(r"\b(\d{6,8})\b", combined) or re.search(
+                    r"(?:code|verification)[:\s]+([A-Z0-9]{6,8})\b", combined, flags=re.IGNORECASE
+                )
                 if code_match:
-                    code = code_match.group(1)
-                    print(f"🔑 Found Basecamp verification code in Gmail: {code}")
+                    code = code_match.group(1).strip()
+                    print(f"🔑 Found verification code '{code}' from '{sender}' (Subject: '{subject}')")
                     return code
         except Exception as e:
             raise RuntimeError(
@@ -113,7 +121,7 @@ def fetch_basecamp_verification_code(gmail_service, sent_after_epoch, timeout_se
 
         time.sleep(5)
 
-    raise TimeoutError("🛑 Timed out waiting 90s for Basecamp verification code email in Gmail.")
+    raise TimeoutError("🛑 Timed out waiting 120s for Basecamp verification code email in Gmail.")
 
 
 def load_processed_state(drive_service):
