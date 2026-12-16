@@ -28,11 +28,10 @@ LL_TOOL_URL = f"{YARA_BASE_URL}/tools/listing-loader-v2"
 AP_TOOL_URL = f"{YARA_BASE_URL}/tools/add-product-v2"
 DOWNLOADS_URL = f"{YARA_BASE_URL}/downloads?page=1&filter=&category=&status="
 
-# Optional: Set AGENT_FILTER = "Melvin" to run only Melvin's POs, or "" to run ALL agents
+# Optional: Set AGENT_FILTER = "Melvin" to run only Melvin's Assigned POs, or "" to run ALL agents
 AGENT_FILTER = os.environ.get("AGENT_FILTER", "").strip()
 
-# Safety & Priority Settings
-ONLY_TODAY = True          # Only run tasks assigned or due TODAY (PHT)
+# Safety & Batch Settings
 MAX_TASKS_PER_RUN = 15     # Hard cap per run to avoid burst traffic on Basecamp/YARA
 MIN_DELAY_SEC = 1.5        # Safe human-like pause between Basecamp requests
 MAX_DELAY_SEC = 3.0        # Safe human-like pause between Basecamp requests
@@ -178,15 +177,10 @@ def fetch_basecamp_verification_code(gmail_service, sent_after_epoch, timeout_se
 
 def get_pending_tracker_tasks(sheets_service):
     """
-    Reads Tracker Sheet:
-    Col D (idx 3): Task
-    Col E (idx 4): Brand
-    Col F (idx 5): Date Assigned
-    Col G (idx 6): Agent
-    Col H (idx 7): Due Date
-    Col J (idx 9): Remarks
-    Col L (idx 11): Status
-    Col M (idx 12): BC Links
+    Reads Tracker Sheet and processes ONLY rows where:
+    - Status (Col L) == 'Assigned'
+    - Date Assigned (Col F) == Today (PHT)
+    - Excludes 'LL Result', 'Listing Loader', and 'Listing Concern'
     """
     range_name = f"'{TRACKER_SHEET_NAME}'!A2:M"
     result = sheets_service.spreadsheets().values().get(
@@ -203,33 +197,36 @@ def get_pending_tracker_tasks(sheets_service):
         def col(i):
             return str(row[i]).strip() if len(row) > i and row[i] is not None else ""
 
-        task_type = col(3)
-        brand = col(4)
-        date_assigned_str = col(5)
-        agent = col(6) or "Unassigned"
-        due_date_str = col(7)
-        remarks = col(9)
-        status = col(11).lower()
-        bc_url = col(12)
+        task_type = col(3)          # Col D: Task
+        brand = col(4)              # Col E: Brand
+        date_assigned_str = col(5)  # Col F: Date Assigned
+        agent = col(6)              # Col G: Agent
+        due_date_str = col(7)       # Col H: Due Date
+        remarks = col(9)            # Col J: Remarks
+        status = col(11).lower()    # Col L: Status
+        bc_url = col(12)            # Col M: BC Links
 
         if not bc_url or "basecamp.com" not in bc_url:
             continue
-        if "complete" in status or "cancel" in status:
+
+        # 1. Process ONLY rows where Status (Col L) is strictly "Assigned"
+        if status != "assigned":
             continue
 
-        # Exclude "LL Result" and "Listing Loader" tasks
-        task_lower = task_type.lower()
-        if "ll result" in task_lower or "listing loader" in task_lower:
-            continue
-
-        if AGENT_FILTER and AGENT_FILTER.lower() not in agent.lower():
-            continue
-
+        # 2. Process ONLY rows where Date Assigned (Col F) is today (current PHT date)
         assigned_date = parse_sheet_date(date_assigned_str)
-        due_date = parse_sheet_date(due_date_str)
-        is_today_prio = (assigned_date == today_pht) or (due_date == today_pht)
+        if assigned_date != today_pht:
+            continue
 
-        if ONLY_TODAY and not is_today_prio:
+        # 3. Exclude non-PO tasks
+        task_lower = task_type.lower()
+        if any(skip in task_lower for skip in ("ll result", "listing loader", "listing concern")):
+            continue
+
+        # 4. Require an assigned agent & apply optional AGENT_FILTER
+        if not agent:
+            continue
+        if AGENT_FILTER and AGENT_FILTER.lower() not in agent.lower():
             continue
 
         normalized_url = normalize_basecamp_url(bc_url)
@@ -246,10 +243,9 @@ def get_pending_tracker_tasks(sheets_service):
             "remarks": remarks,
             "date_assigned": date_assigned_str,
             "due_date": due_date_str,
-            "is_today_prio": is_today_prio,
         })
 
-    tasks.sort(key=lambda t: (not t["is_today_prio"], t["row_num"]))
+    tasks.sort(key=lambda t: t["row_num"])
     return tasks[:MAX_TASKS_PER_RUN]
 
 
@@ -463,10 +459,9 @@ def parse_basecamp_po_details(page, task):
     Opens Basecamp To-do URL using the existing authenticated session,
     extracts Column Letter, PO #, and downloads the DD .xlsx file.
     """
-    prio_tag = "🔥 PRIO (Today)" if task["is_today_prio"] else "Backlog"
     print(
-        f"🌐 [{prio_tag}] Opening Basecamp To-do for [{task['agent']}] ({task['brand']}) "
-        f"| Task: {task['task_type']} | Assigned: {task['date_assigned'] or 'N/A'} | Due: {task['due_date'] or 'N/A'} -> {task['bc_url']}"
+        f"🌐 [Assigned Today] Opening Basecamp To-do for [{task['agent']}] ({task['brand']}) "
+        f"| Task: {task['task_type']} | Assigned: {task['date_assigned']} | Due: {task['due_date'] or 'N/A'} -> {task['bc_url']}"
     )
     page.goto(task["bc_url"], wait_until="domcontentloaded", timeout=60000)
     human_pause(MIN_DELAY_SEC, MAX_DELAY_SEC)
@@ -705,8 +700,7 @@ def run_po_yara_pipeline():
     session_file_id, saved_storage_state = load_drive_json(drive_service, SESSION_FILE_NAME)
 
     tasks = get_pending_tracker_tasks(sheets_service)
-    prio_count = sum(1 for t in tasks if t["is_today_prio"])
-    print(f"📋 Found {len(tasks)} open Tracker tasks to inspect ({prio_count} Today Prio, cap={MAX_TASKS_PER_RUN}).")
+    print(f"📋 Found {len(tasks)} 'Assigned' Tracker tasks for today (cap={MAX_TASKS_PER_RUN}).")
     if not tasks:
         return
 
