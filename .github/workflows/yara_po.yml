@@ -34,4 +34,4 @@ jobs:
           BASECAMP_EMAIL: ${{ secrets.BASECAMP_EMAIL }}
           BASECAMP_PASSWORD: ${{ secrets.BASECAMP_PASSWORD }}
           GOOGLE_TOKEN_PICKLE_B64: ${{ secrets.GOOGLE_TOKEN_PICKLE_B64 }}
-        run: python yara_po_automation.py
+        run: python -u yara_po_automation.py
