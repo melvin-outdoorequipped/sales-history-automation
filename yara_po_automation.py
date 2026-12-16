@@ -1,367 +1,666 @@
 import os
+import io
 import re
+import json
 import time
-from datetime import datetime
-from zoneinfo import ZoneInfo
-
+import random
+import base64
+import pickle
 import openpyxl
+from datetime import datetime, timezone, timedelta
 from playwright.sync_api import sync_playwright
-from google.oauth2.credentials import Credentials
-from google.oauth2 import service_account
+from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload
+from googleapiclient.http import MediaIoBaseUpload
 
-# ==============================================================================
-# CONFIGURATION
-# ==============================================================================
-PHT = ZoneInfo("Asia/Manila")
-TODAY_STR = datetime.now(PHT).strftime("%m/%d/%Y")
+# --- CONFIGURATION ---
+TRACKER_SPREADSHEET_ID = "1aBOYH2ShWyW8ASamH23WAFdoi0NR8bIebsQGuAnU67A"
+TRACKER_SHEET_NAME = "Copy of Task Masterlist - Operations"
 
-YARA_URL = "https://yara.example.com"          # Replace with your YARA URL
-YARA_USER = os.getenv("YARA_USER", "")
-YARA_PASS = os.getenv("YARA_PASS", "")
+LISTING_LOADER_FOLDER_ID = "1_v_AhjYeMMya5f0_OYJoPnv3nYeKZ0f5"
+ADD_PRODUCT_FOLDER_ID = "1J_EXklQzEzfN9lv5478Lr6A2lP1DHtMp"
+STATE_FILE_NAME = "_yara_po_processed_state.json"
 
-BASECAMP_USER = os.getenv("BASECAMP_USER", "")
-BASECAMP_PASS = os.getenv("BASECAMP_PASS", "")
+YARA_BASE_URL = "https://yara.outdoorequippedservice.com"
+LL_TOOL_URL = f"{YARA_BASE_URL}/tools/listing-loader-v2"
+AP_TOOL_URL = f"{YARA_BASE_URL}/tools/add-product-v2"
+DOWNLOADS_URL = f"{YARA_BASE_URL}/downloads?page=1&filter=&category=&status="
 
-# Google Drive Settings
-ROOT_DRIVE_FOLDER_ID = "YOUR_ROOT_DRIVE_FOLDER_ID"
-GOOGLE_CREDS_FILE = "token.json"               # Or "service_account.json"
-USE_SERVICE_ACCOUNT = False                    # Set True if using service_account.json
+# Optional: Set AGENT_FILTER = "Melvin" to run only Melvin's POs, or "" to run ALL agents
+AGENT_FILTER = os.environ.get("AGENT_FILTER", "").strip()
 
-DOWNLOAD_DIR = "./downloads"
-RESULTS_DIR = "./yara_results"
-MAX_TASKS = 15
+# Safety & Priority Settings
+ONLY_TODAY = True          # Only run tasks assigned or due TODAY (PHT)
+MAX_TASKS_PER_RUN = 15     # Hard cap per run to avoid burst traffic on Basecamp/YARA
+MIN_DELAY_SEC = 1.5        # Safe human-like pause between Basecamp requests
+MAX_DELAY_SEC = 3.0        # Safe human-like pause between Basecamp requests
 
-# Filtering Rules
-SKIP_TASK_KEYWORDS = ["ll result", "listing loader"]
-EXCLUDED_FILE_KEYWORDS = ["masterlist", "ll result", "listing loader"]
+PHT = timezone(timedelta(hours=8))
 
 
-# ==============================================================================
-# 1. GOOGLE DRIVE AUTH & UPLOAD HELPERS
-# ==============================================================================
-def get_drive_service():
-    scopes = ["https://www.googleapis.com/auth/drive"]
-    if USE_SERVICE_ACCOUNT:
-        creds = service_account.Credentials.from_service_account_file(
-            GOOGLE_CREDS_FILE, scopes=scopes
-        )
-    else:
-        creds = Credentials.from_authorized_user_file(GOOGLE_CREDS_FILE, scopes)
-    return build("drive", "v3", credentials=creds)
+def human_pause(min_sec=MIN_DELAY_SEC, max_sec=MAX_DELAY_SEC):
+    """Randomized delay to prevent bot/rate-limit flags."""
+    time.sleep(random.uniform(min_sec, max_sec))
 
 
-def get_or_create_drive_folder(drive_service, folder_name: str, parent_id: str) -> str:
-    safe_name = folder_name.replace("'", "\\'")
-    query = (
-        f"name = '{safe_name}' and "
-        f"'{parent_id}' in parents and "
-        f"mimeType = 'application/vnd.google-apps.folder' and "
-        f"trashed = false"
-    )
-    res = drive_service.files().list(q=query, fields="files(id, name)").execute()
-    files = res.get("files", [])
-    if files:
-        return files[0]["id"]
-
-    meta = {
-        "name": folder_name,
-        "mimeType": "application/vnd.google-apps.folder",
-        "parents": [parent_id],
-    }
-    folder = drive_service.files().create(body=meta, fields="id").execute()
-    print(f"📁 Created Drive folder: {folder_name}")
-    return folder["id"]
+def normalize_basecamp_url(url):
+    """Normalizes app.basecamp.com to 3.basecamp.com so session cookies stay on one host."""
+    return re.sub(r"^https?://app\.basecamp\.com", "https://3.basecamp.com", url.strip(), flags=re.IGNORECASE)
 
 
-def upload_results_to_drive(drive_service, file_paths: dict, brand: str, po: str):
-    """
-    Uploads downloaded LL and AP result files to:
-    ROOT_DRIVE_FOLDER_ID -> Brand Folder -> PO Folder
-    """
-    brand_folder_id = get_or_create_drive_folder(drive_service, brand, ROOT_DRIVE_FOLDER_ID)
-    po_folder_id = get_or_create_drive_folder(drive_service, po, brand_folder_id)
-
-    for imp_name, local_path in file_paths.items():
-        fname = os.path.basename(local_path)
-        meta = {"name": fname, "parents": [po_folder_id]}
-        media = MediaFileUpload(local_path, resumable=True)
-        uploaded = (
-            drive_service.files()
-            .create(body=meta, media_body=media, fields="id, webViewLink")
-            .execute()
-        )
-        print(f"☁️ Uploaded [{imp_name}] to Drive ({brand}/{po}): {fname} -> {uploaded.get('webViewLink')}")
-
-
-# ==============================================================================
-# 2. TRACKER & BASECAMP PARSING HELPERS
-# ==============================================================================
-def should_skip_task(task_title: str, task_notes: str = "") -> bool:
-    text = f"{task_title} {task_notes}".lower()
-    return any(kw in text for kw in SKIP_TASK_KEYWORDS)
-
-
-def extract_dd_from_basecamp(page, bc_url: str, download_dir: str):
-    """
-    Opens the Basecamp To-do, finds the specific post/comment block defining
-    'Column X' and 'PO# ...', and downloads the attached DD Excel file
-    while ignoring Masterlist / LL files.
-    """
-    page.goto(bc_url, wait_until="networkidle")
-
-    # Locate all post/comment blocks in Basecamp
-    blocks = page.locator(".todo__details, .recording-content, .comment__content, .formatted_content, article")
-    count = blocks.count()
-
-    for i in range(count):
-        block = blocks.nth(i)
-        text = block.inner_text()
-
-        col_match = re.search(r"Column\s*[:#]?\s*([A-Z]{1,3})\b", text, re.IGNORECASE)
-        po_match = re.search(r"PO\s*#?\s*[:\-]?\s*([A-Za-z0-9\-_]+)", text, re.IGNORECASE)
-
-        if not col_match:
+def parse_sheet_date(date_str):
+    """Parses sheet date strings like '12/16/2026' or '2026-12-16' into a date object."""
+    if not date_str:
+        return None
+    clean = str(date_str).strip().split(" ")[0]
+    for fmt in ("%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(clean, fmt).date()
+        except ValueError:
             continue
-
-        target_col = col_match.group(1).upper()
-        po_num = po_match.group(1).upper() if po_match else "UNKNOWN_PO"
-
-        # Search attachments strictly inside THIS message block
-        attachments = block.locator("a[href*='download'], a[href*='/blobs/'], .attachment a")
-        att_count = attachments.count()
-
-        valid_candidates = []
-        for j in range(att_count):
-            att = attachments.nth(j)
-            parent_text = att.locator("..").inner_text()
-            combined = f"{att.inner_text()} {parent_text}"
-
-            fn_match = re.search(r"([\w\s\.\-\(\)#]+\.xlsx?)", combined, re.IGNORECASE)
-            file_name = fn_match.group(1).strip() if fn_match else ""
-
-            if not file_name:
-                continue
-
-            # Exclude Masterlist, LL Result, Listing Loader
-            if any(bad in file_name.lower() for bad in EXCLUDED_FILE_KEYWORDS):
-                continue
-
-            valid_candidates.append((file_name, att))
-
-        if valid_candidates:
-            # Prioritize files explicitly containing 'DD' (e.g., 'Full DD')
-            dd_matches = [c for c in valid_candidates if "dd" in c[0].lower()]
-            chosen_name, chosen_locator = dd_matches[0] if dd_matches else valid_candidates[0]
-
-            with page.expect_download() as dl_info:
-                chosen_locator.click()
-
-            download = dl_info.value
-            save_path = os.path.join(download_dir, chosen_name)
-            download.save_as(save_path)
-
-            print(f"📥 Downloaded DD file: {chosen_name} (Target Column: {target_col}, PO: {po_num})")
-            return {
-                "file_path": save_path,
-                "file_name": chosen_name,
-                "column": target_col,
-                "po": po_num,
-            }
-
     return None
 
 
-# ==============================================================================
-# 3. EXCEL UPC EXTRACTION
-# ==============================================================================
-def extract_upcs_from_excel(file_path: str, target_col: str) -> list:
-    wb = openpyxl.load_workbook(file_path, data_only=True)
-    ws = wb.active
+def get_google_services():
+    token_b64 = os.environ.get("GOOGLE_TOKEN_PICKLE_B64")
+    if not token_b64:
+        raise ValueError("❌ GOOGLE_TOKEN_PICKLE_B64 environment variable is missing!")
 
-    upcs = []
-    col_idx = openpyxl.utils.column_index_from_string(target_col)
+    creds = pickle.loads(base64.b64decode(token_b64))
+    if creds.valid is False and creds.expired and creds.refresh_token:
+        creds.refresh(Request())
 
-    # Scan rows for valid numeric UPCs (10–14 digits) where quantity/flag exists in target_col
-    # Adjust 'upc_col_idx' if your DD sheets always store UPCs in a fixed column (e.g., Col A or B)
-    upc_col_idx = None
-    for row in ws.iter_rows(min_row=1, max_row=15):
-        for cell in row:
-            val = str(cell.value or "").strip().lower()
-            if val in ("upc", "upc code", "barcode", "ean"):
-                upc_col_idx = cell.column
+    drive_service = build("drive", "v3", credentials=creds)
+    sheets_service = build("sheets", "v4", credentials=creds)
+    gmail_service = build("gmail", "v1", credentials=creds)
+    return drive_service, sheets_service, gmail_service
+
+
+def fetch_basecamp_verification_code(gmail_service, sent_after_epoch, timeout_sec=120):
+    """
+    Polls Gmail for 'Your Basecamp 5 verification code' and extracts the exact
+    6-character alphanumeric code (e.g. DAGZHV) from the newest message.
+    """
+    profile = gmail_service.users().getProfile(userId="me").execute()
+    print(f"📧 Checking Gmail ({profile.get('emailAddress')}) for Basecamp verification code...")
+
+    deadline = time.time() + timeout_sec
+    query = 'subject:"Your Basecamp 5 verification code" OR from:support@basecamp.com'
+
+    while time.time() < deadline:
+        try:
+            res = gmail_service.users().messages().list(
+                userId="me",
+                q=query,
+                includeSpamTrash=True,
+                maxResults=5,
+            ).execute()
+            messages = res.get("messages", [])
+
+            for msg_meta in messages:
+                msg = gmail_service.users().messages().get(userId="me", id=msg_meta["id"], format="full").execute()
+                internal_date_sec = int(msg.get("internalDate", 0)) / 1000.0
+
+                if internal_date_sec < (sent_after_epoch - 20):
+                    continue
+
+                snippet = msg.get("snippet", "")
+                match = re.search(
+                    r"verification code in Basecamp\.?\s*([A-Z0-9]{6})\b",
+                    snippet,
+                    flags=re.IGNORECASE,
+                )
+                if match:
+                    code = match.group(1).upper()
+                    print(f"🔑 Found Basecamp verification code: {code}")
+                    return code
+        except Exception as e:
+            raise RuntimeError(f"🛑 Error reading Gmail: {e}")
+
+        time.sleep(4)
+
+    raise TimeoutError("🛑 Timed out waiting 120s for Basecamp verification code email in Gmail.")
+
+
+def load_processed_state(drive_service):
+    query = f"name='{STATE_FILE_NAME}' and '{LISTING_LOADER_FOLDER_ID}' in parents and trashed=false"
+    res = drive_service.files().list(
+        q=query,
+        fields="files(id, name)",
+        supportsAllDrives=True,
+        includeItemsFromAllDrives=True,
+    ).execute()
+    files = res.get("files", [])
+    if not files:
+        return None, {}
+    file_id = files[0]["id"]
+    raw = drive_service.files().get_media(fileId=file_id).execute().decode("utf-8")
+    try:
+        return file_id, json.loads(raw)
+    except Exception:
+        return file_id, {}
+
+
+def save_processed_state(drive_service, file_id, state_dict):
+    media = MediaIoBaseUpload(
+        io.BytesIO(json.dumps(state_dict, indent=2).encode("utf-8")),
+        mimetype="application/json",
+    )
+    if file_id:
+        drive_service.files().update(
+            fileId=file_id,
+            media_body=media,
+            supportsAllDrives=True,
+        ).execute()
+        return file_id
+    else:
+        created = drive_service.files().create(
+            body={"name": STATE_FILE_NAME, "parents": [LISTING_LOADER_FOLDER_ID]},
+            media_body=media,
+            fields="id",
+            supportsAllDrives=True,
+        ).execute()
+        return created.get("id")
+
+
+def get_pending_tracker_tasks(sheets_service):
+    """
+    Reads Tracker Sheet:
+    Col D (idx 3): Task
+    Col E (idx 4): Brand
+    Col F (idx 5): Date Assigned
+    Col G (idx 6): Agent
+    Col H (idx 7): Due Date
+    Col J (idx 9): Remarks
+    Col L (idx 11): Status
+    Col M (idx 12): BC Links
+    """
+    range_name = f"'{TRACKER_SHEET_NAME}'!A2:M"
+    result = sheets_service.spreadsheets().values().get(
+        spreadsheetId=TRACKER_SPREADSHEET_ID,
+        range=range_name,
+    ).execute()
+    rows = result.get("values", [])
+
+    today_pht = datetime.now(PHT).date()
+    print(f"📅 Today's Date (PHT): {today_pht.strftime('%m/%d/%Y')}")
+
+    tasks = []
+    for idx, row in enumerate(rows, start=2):
+        def col(i):
+            return str(row[i]).strip() if len(row) > i and row[i] is not None else ""
+
+        task_type = col(3)
+        brand = col(4)
+        date_assigned_str = col(5)
+        agent = col(6) or "Unassigned"
+        due_date_str = col(7)
+        remarks = col(9)
+        status = col(11).lower()
+        bc_url = col(12)
+
+        if not bc_url or "basecamp.com" not in bc_url:
+            continue
+        if "complete" in status or "cancel" in status:
+            continue
+
+        # Exclude "LL Result" and "Listing Loader" tasks
+        task_lower = task_type.lower()
+        if "ll result" in task_lower or "listing loader" in task_lower:
+            continue
+
+        if AGENT_FILTER and AGENT_FILTER.lower() not in agent.lower():
+            continue
+
+        assigned_date = parse_sheet_date(date_assigned_str)
+        due_date = parse_sheet_date(due_date_str)
+        is_today_prio = (assigned_date == today_pht) or (due_date == today_pht)
+
+        if ONLY_TODAY and not is_today_prio:
+            continue
+
+        normalized_url = normalize_basecamp_url(bc_url)
+        todo_match = re.search(r"/todos/(\d+)", normalized_url)
+        todo_id = todo_match.group(1) if todo_match else str(idx)
+
+        tasks.append({
+            "row_num": idx,
+            "todo_id": todo_id,
+            "bc_url": normalized_url,
+            "agent": agent,
+            "brand": brand or "UnknownBrand",
+            "task_type": task_type,
+            "remarks": remarks,
+            "date_assigned": date_assigned_str,
+            "due_date": due_date_str,
+            "is_today_prio": is_today_prio,
+        })
+
+    tasks.sort(key=lambda t: (not t["is_today_prio"], t["row_num"]))
+    return tasks[:MAX_TASKS_PER_RUN]
+
+
+def col_letter_to_index(col_str):
+    """Converts Excel column letters like 'KW' or 'H' to 0-based index."""
+    col_str = col_str.strip().upper()
+    exp = 0
+    col_num = 0
+    for char in reversed(col_str):
+        col_num += (ord(char) - ord("A") + 1) * (26 ** exp)
+        exp += 1
+    return col_num - 1
+
+
+def extract_upcs_from_dd(xlsx_path, target_col_letter):
+    """Finds the 'UPC' header row and extracts all UPCs where target_col_letter has > 0 or non-empty value."""
+    wb = openpyxl.load_workbook(xlsx_path, data_only=True, read_only=True)
+    target_idx = col_letter_to_index(target_col_letter)
+    extracted_upcs = []
+
+    for sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+        upc_idx = None
+        header_row_num = None
+
+        for r_idx, row in enumerate(ws.iter_rows(max_row=25, values_only=True), start=1):
+            if not row:
+                continue
+            for c_idx, val in enumerate(row):
+                if val is not None and str(val).strip().upper() in ("UPC", "UPC CODE", "UPC/EAN"):
+                    upc_idx = c_idx
+                    header_row_num = r_idx
+                    break
+            if upc_idx is not None:
                 break
-        if upc_col_idx:
+
+        if upc_idx is None:
+            continue
+
+        for row in ws.iter_rows(min_row=header_row_num + 1, values_only=True):
+            if not row or len(row) <= max(upc_idx, target_idx):
+                continue
+            raw_upc = row[upc_idx]
+            flag_val = row[target_idx]
+
+            if raw_upc is None or flag_val is None:
+                continue
+
+            flag_str = str(flag_val).strip()
+            if not flag_str or flag_str in ("0", "0.0", "-", "N/A", "FALSE", "False"):
+                continue
+            try:
+                if float(flag_str) <= 0:
+                    continue
+            except ValueError:
+                pass
+
+            upc_clean = re.sub(r"\.0$", "", str(raw_upc).strip())
+            if upc_clean and upc_clean not in extracted_upcs:
+                extracted_upcs.append(upc_clean)
+
+        if extracted_upcs:
             break
 
-    if not upc_col_idx:
-        upc_col_idx = 1  # Fallback to Column A
-
-    for r in range(2, ws.max_row + 1):
-        flag_val = ws.cell(row=r, column=col_idx).value
-        if flag_val is not None and str(flag_val).strip() not in ("", "0", "0.0"):
-            raw_upc = str(ws.cell(row=r, column=upc_col_idx).value or "").strip()
-            clean_upc = re.sub(r"\.0$", "", raw_upc)
-            if clean_upc.isdigit() and len(clean_upc) >= 10:
-                upcs.append(clean_upc)
-
-    return list(dict.fromkeys(upcs))  # Deduplicate while preserving order
+    wb.close()
+    return extracted_upcs
 
 
-# ==============================================================================
-# 4. YARA SUBMISSION & RESULT DOWNLOAD
-# ==============================================================================
-def submit_to_yara(page, po_num: str, upcs: list):
+def login_basecamp_once(page, gmail_service):
     """
-    Submits UPCs to Listing Loader V2 and Add Product V2 in YARA.
-    Update the selectors below to match your YARA form inputs.
+    Logs into Basecamp ONCE per run. If Basecamp triggers email device verification,
+    automatically reads the 6-character code from Gmail and completes verification.
     """
-    ll_name = f"LL-{po_num}"
-    ap_name = f"AP-{po_num}"
-    upc_blob = "\n".join(upcs)
+    bc_email = os.environ.get("BASECAMP_EMAIL", "").strip()
+    bc_pass = os.environ.get("BASECAMP_PASSWORD", "").strip()
+    if not bc_email or not bc_pass:
+        raise ValueError("❌ BASECAMP_EMAIL / BASECAMP_PASSWORD secrets are missing!")
 
-    # --- Submit Listing Loader V2 ---
-    print(f"🚀 Submitting to Listing Loader V2 | Import Name: '{ll_name}' | UPCs: {len(upcs)}")
-    page.goto(f"{YARA_URL}/listing-loader-v2", wait_until="networkidle")
-    page.fill("input[name='import_name']", ll_name)
-    page.fill("textarea[name='upcs']", upc_blob)
-    page.click("button[type='submit']")
-    page.wait_for_load_state("networkidle")
+    print("🔐 Signing into Basecamp (single session login)...")
+    page.goto("https://launchpad.37signals.com/signin", wait_until="domcontentloaded", timeout=60000)
+    human_pause(1.0, 2.0)
 
-    # --- Submit Add Product V2 ---
-    print(f"🚀 Submitting to Add Product V2 | Import Name: '{ap_name}' | UPCs: {len(upcs)}")
-    page.goto(f"{YARA_URL}/add-product-v2", wait_until="networkidle")
-    page.fill("input[name='import_name']", ap_name)
-    page.fill("textarea[name='upcs']", upc_blob)
-    page.click("button[type='submit']")
-    page.wait_for_load_state("networkidle")
+    email_locator = page.locator("input#username, input[name='username'], input[type='email']").first
+    password_locator = page.locator("input[type='password']").first
 
-    return [ll_name, ap_name]
+    if email_locator.is_visible():
+        email_locator.fill(bc_email)
+        human_pause(0.5, 1.0)
+        if not password_locator.is_visible():
+            next_btn = page.get_by_role("button", name="Next")
+            if next_btn.is_visible():
+                next_btn.click()
+            else:
+                page.locator("button[type='submit'], input[type='submit']").first.click()
+
+    password_locator.wait_for(state="visible", timeout=15000)
+    password_locator.fill(bc_pass)
+    human_pause(0.5, 1.0)
+
+    login_sent_epoch = time.time()
+    login_btn = page.get_by_role("button", name="Log in")
+    if login_btn.is_visible():
+        login_btn.click()
+    else:
+        page.locator("button[type='submit'], input[type='submit']").first.click()
+
+    page.wait_for_timeout(3500)
+
+    if "email_verification" in page.url:
+        code = fetch_basecamp_verification_code(gmail_service, login_sent_epoch, timeout_sec=120)
+        code_input = page.locator("input[type='text'], input[name*='code' i]").first
+        code_input.wait_for(state="visible", timeout=10000)
+        code_input.click()
+        page.keyboard.type(code, delay=100)
+        human_pause(0.5, 1.0)
+
+        submit_btn = page.locator("button[type='submit'], input[type='submit']").first
+        if submit_btn.is_visible():
+            submit_btn.click()
+        else:
+            code_input.press("Enter")
+
+        page.wait_for_timeout(3500)
+
+    if "launchpad.37signals.com" in page.url:
+        snippet = page.locator("body").inner_text()[:250].replace("\n", " ")
+        raise RuntimeError(
+            f"🛑 Halting immediately to protect account: Basecamp did not complete login (URL: {page.url}). "
+            f"Page says: {snippet}"
+        )
+
+    print("✅ Basecamp session verified!")
 
 
-def wait_and_download_yara_results(page, import_names: list, results_dir: str, timeout: int = 300) -> dict:
+def download_basecamp_dd_xlsx(page):
     """
-    Polls the YARA Import History table until both LL-{PO} and AP-{PO}
-    reach 'Completed', then clicks the download action and saves each file.
+    Finds and downloads the actual DD .xlsx attachment on a Basecamp To-do page,
+    explicitly ignoring 'Masterlist', 'LL Result', or 'Listing Loader' files
+    and prioritizing filenames containing 'DD'.
     """
-    os.makedirs(results_dir, exist_ok=True)
-    pending = set(import_names)
-    downloaded_files = {}
-    start_time = time.time()
+    candidates = page.locator(
+        "a[href*='.xlsx' i], "
+        "a[download*='.xlsx' i], "
+        "a[href*='/attachments/'][href*='download'], "
+        "figure.attachment a, "
+        ".attachment a"
+    )
+    count = candidates.count()
 
-    print(f"⏳ Waiting for YARA imports to complete: {', '.join(pending)}")
+    dd_links = []
+    other_valid_links = []
 
-    while pending and (time.time() - start_time) < timeout:
-        page.goto(f"{YARA_URL}/imports", wait_until="networkidle")
-        rows = page.locator("table tbody tr")
+    for i in range(count):
+        link = candidates.nth(i)
+        href = (link.get_attribute("href") or "").lower()
+        dl_attr = (link.get_attribute("download") or "").lower()
+        link_txt = link.inner_text().lower()
+        parent_txt = link.locator("..").inner_text().lower()
+        combined_info = f"{href} {dl_attr} {link_txt} {parent_txt}"
 
-        for i in range(rows.count()):
-            row = rows.nth(i)
-            row_text = row.inner_text()
+        if ".xlsx" not in combined_info:
+            continue
 
-            for imp_name in list(pending):
-                if imp_name in row_text and "Completed" in row_text:
-                    print(f"✅ {imp_name} Completed! Downloading result file...")
-                    with page.expect_download() as dl_info:
-                        row.locator("td:last-child a, td:last-child button").first.click()
+        # Skip Masterlist and output/result spreadsheets
+        if any(bad in combined_info for bad in ("masterlist", "ll result", "listing loader")):
+            continue
 
-                    download = dl_info.value
-                    out_name = f"{imp_name}_{download.suggested_filename}"
-                    save_path = os.path.join(results_dir, out_name)
-                    download.save_as(save_path)
+        # Prioritize files explicitly labeled with 'DD' (e.g. "Full DD 06.16.26.xlsx")
+        if re.search(r"\bdd\b", combined_info):
+            dd_links.append(link)
+        else:
+            other_valid_links.append(link)
 
-                    print(f"📥 Saved YARA result: {save_path}")
-                    downloaded_files[imp_name] = save_path
-                    pending.remove(imp_name)
+    # Check DD-named links first (newest first), then fallback non-masterlist .xlsx links
+    ordered_links = list(reversed(dd_links)) + list(reversed(other_valid_links))
 
-        if pending:
-            time.sleep(5)
+    for link in ordered_links:
+        try:
+            with page.expect_download(timeout=120000) as dl_info:
+                link.click(force=True)
+            dl = dl_info.value
+            filename = dl.suggested_filename
+            fname_lower = filename.lower()
 
-    if pending:
-        print(f"⚠️ Timed out waiting for YARA results: {', '.join(pending)}")
+            if not fname_lower.endswith(".xlsx"):
+                continue
+            if any(bad in fname_lower for bad in ("masterlist", "ll result", "listing loader")):
+                continue
 
-    return downloaded_files
+            dd_path = f"/tmp/{filename}"
+            dl.save_as(dd_path)
+            return dd_path, filename
+        except Exception:
+            continue
+
+    return None, None
 
 
-# ==============================================================================
-# 5. MAIN EXECUTION PIPELINE
-# ==============================================================================
-def run_pipeline(tracker_tasks: list):
-    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-    os.makedirs(RESULTS_DIR, exist_ok=True)
+def parse_basecamp_po_details(page, task):
+    """
+    Opens Basecamp To-do URL using the existing authenticated session,
+    extracts Column Letter, PO #, and downloads the DD .xlsx file.
+    """
+    prio_tag = "🔥 PRIO (Today)" if task["is_today_prio"] else "Backlog"
+    print(
+        f"🌐 [{prio_tag}] Opening Basecamp To-do for [{task['agent']}] ({task['brand']}) "
+        f"| Task: {task['task_type']} | Assigned: {task['date_assigned'] or 'N/A'} | Due: {task['due_date'] or 'N/A'} -> {task['bc_url']}"
+    )
+    page.goto(task["bc_url"], wait_until="domcontentloaded", timeout=60000)
+    human_pause(MIN_DELAY_SEC, MAX_DELAY_SEC)
 
-    print(f"📅 Today's Date (PHT): {TODAY_STR}")
-    drive_service = get_drive_service()
+    if "launchpad.37signals.com" in page.url or page.locator("input[type='password']").is_visible():
+        raise RuntimeError("🛑 Session expired or redirected to Basecamp login—stopping safely without retrying.")
+
+    body_text = page.locator("body").inner_text()
+
+    col_matches = re.findall(r"\bColumn\s+([A-Z]{1,3})\b", body_text, flags=re.IGNORECASE)
+    if not col_matches and task["remarks"]:
+        col_matches = re.findall(r"\bColumn\s+([A-Z]{1,3})\b", task["remarks"], flags=re.IGNORECASE)
+    if not col_matches:
+        print(f"⚠️ No target column found in Basecamp thread for {task['todo_id']}. Skipping.")
+        return None
+
+    target_col = col_matches[-1].upper()
+
+    po_matches = re.findall(r"\bPO\s*#?:?\s*([A-Z0-9_-]{5,})\b", body_text, flags=re.IGNORECASE)
+    po_number = po_matches[-1].upper() if po_matches else f"TODO-{task['todo_id']}"
+
+    dd_path, dd_filename = download_basecamp_dd_xlsx(page)
+    if not dd_path:
+        print(f"⚠️ No valid DD .xlsx attachment found on Basecamp thread {task['todo_id']} (ignored Masterlist/LL files). Skipping.")
+        return None
+
+    print(f"📥 Downloaded DD file: {dd_filename} (Target Column: {target_col}, PO: {po_number})")
+    return {
+        "target_col": target_col,
+        "po_number": po_number,
+        "dd_path": dd_path,
+    }
+
+
+def login_yara_once(page):
+    """Logs into YARA once at the start of the pipeline."""
+    email = os.environ.get("YARA_EMAIL", "").strip()
+    password = os.environ.get("YARA_PASSWORD", "").strip()
+    if not email or not password:
+        raise ValueError("❌ YARA_EMAIL / YARA_PASSWORD secrets are missing!")
+
+    page.goto(LL_TOOL_URL, wait_until="domcontentloaded", timeout=60000)
+    human_pause(1.0, 2.0)
+    if page.locator("input[type='password']").is_visible():
+        print("🔐 Signing into YARA (single session login)...")
+        page.locator("input[type='email'], input[name='email'], input[type='text']").first.fill(email)
+        page.locator("input[type='password']").first.fill(password)
+        page.locator("button[type='submit'], button:has-text('Sign In'), button:has-text('Login')").first.click()
+        page.locator("input[type='password']").wait_for(state="detached", timeout=30000)
+        human_pause(1.0, 1.5)
+        print("✅ YARA session verified!")
+
+
+def submit_yara_upc_tool(page, tool_url, tool_label, import_name, upc_list):
+    """Submits UPC list to either Listing Loader V2 or Add Product V2."""
+    print(f"🚀 Submitting to {tool_label} | Import Name: '{import_name}' | UPCs: {len(upc_list)}")
+    page.goto(tool_url, wait_until="domcontentloaded", timeout=60000)
+    human_pause(1.0, 2.0)
+
+    if page.locator("input[type='password']").is_visible():
+        raise RuntimeError("🛑 YARA session expired mid-run—halting safely without re-login loop.")
+
+    import_input = page.locator("input[placeholder*='Import' i], input[type='text']").first
+    import_input.fill(import_name)
+
+    selects = page.locator("select")
+    if selects.count() > 0:
+        selects.first.select_option(label="UPC")
+
+    textarea = page.locator("textarea").first
+    textarea.fill("\n".join(upc_list))
+
+    page.locator("button:has-text('Submit'), button[type='submit']").first.click()
+    human_pause(2.0, 3.0)
+
+
+def wait_and_download_yara_batch(page, import_name):
+    """Polls YARA Downloads page every 6 seconds until the batch matching import_name completes."""
+    page.goto(DOWNLOADS_URL, wait_until="domcontentloaded", timeout=60000)
+    human_pause(1.5, 2.5)
+
+    max_wait = 600
+    elapsed = 0
+    while elapsed < max_wait:
+        row = page.locator("tr, [role='row'], div").filter(has_text=import_name).filter(
+            has_text=re.compile(r"(Completed|Processing|Pending|Queued|Failed|Error)", re.IGNORECASE)
+        ).last
+
+        if row.count() > 0:
+            txt = row.inner_text()
+            if "Completed" in txt:
+                clickable = row.locator("a, button, [role='button']")
+                btn = clickable.last if clickable.count() > 0 else row.locator("svg").last
+                with page.expect_download(timeout=120000) as dl_info:
+                    btn.click(force=True)
+                dl = dl_info.value
+                local_path = f"/tmp/{dl.suggested_filename}"
+                dl.save_as(local_path)
+                print(f"📦 Downloaded YARA result for '{import_name}': {dl.suggested_filename}")
+                return local_path, dl.suggested_filename
+            elif "Failed" in txt or "Error" in txt:
+                raise RuntimeError(f"❌ YARA batch failed for '{import_name}': {txt}")
+
+        time.sleep(6)
+        elapsed += 6
+        page.reload(wait_until="domcontentloaded", timeout=60000)
+
+    raise TimeoutError(f"❌ Timed out waiting for YARA batch: {import_name}")
+
+
+def upload_labeled_file_to_drive(drive_service, local_path, folder_id, labeled_name):
+    with open(local_path, "rb") as f:
+        data = f.read()
+
+    mimetype = (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        if labeled_name.lower().endswith(".xlsx")
+        else "text/csv"
+    )
+    media = MediaIoBaseUpload(io.BytesIO(data), mimetype=mimetype, chunksize=8 * 1024 * 1024, resumable=True)
+
+    drive_service.files().create(
+        body={"name": labeled_name, "parents": [folder_id]},
+        media_body=media,
+        fields="id",
+        supportsAllDrives=True,
+    ).execute()
+    print(f"✅ Uploaded to Drive Hub: {labeled_name}")
+
+
+def run_po_yara_pipeline():
+    drive_service, sheets_service, gmail_service = get_google_services()
+    state_file_id, processed_state = load_processed_state(drive_service)
+
+    tasks = get_pending_tracker_tasks(sheets_service)
+    prio_count = sum(1 for t in tasks if t["is_today_prio"])
+    print(f"📋 Found {len(tasks)} open Tracker tasks to inspect ({prio_count} Today Prio, cap={MAX_TASKS_PER_RUN}).")
+    if not tasks:
+        return
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        context = browser.new_context(accept_downloads=True)
-        bc_page = context.new_page()
-        yara_page = context.new_page()
+        context = browser.new_context(
+            accept_downloads=True,
+            viewport={"width": 1440, "height": 900},
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+        )
+        page = context.new_page()
 
-        # NOTE: Insert your existing YARA & Basecamp login calls here
-        # login_yara(yara_page, YARA_USER, YARA_PASS)
-        # login_basecamp(bc_page, BASECAMP_USER, BASECAMP_PASS)
+        # Authenticate ONCE per service at startup (with auto-Gmail 2FA for Basecamp)
+        login_yara_once(page)
+        login_basecamp_once(page, gmail_service)
 
-        inspected = 0
-        for task in tracker_tasks:
-            if inspected >= MAX_TASKS:
+        for task in tasks:
+            try:
+                po_info = parse_basecamp_po_details(page, task)
+                if not po_info:
+                    continue
+
+                unique_key = f"{task['todo_id']}_{po_info['po_number']}_{po_info['target_col']}"
+                if unique_key in processed_state:
+                    print(f"⏭️ Already processed {unique_key}. Skipping.")
+                    continue
+
+                upcs = extract_upcs_from_dd(po_info["dd_path"], po_info["target_col"])
+                if not upcs:
+                    print(f"⚠️ 0 UPCs found in Column {po_info['target_col']} for {po_info['po_number']}.")
+                    continue
+
+                base_label = f"{task['agent']} - {po_info['po_number']} - {task['brand']}"
+                # Keep YARA Import Name <= 20 chars so YARA never truncates the prefix
+                ll_import_name = f"LL-{po_info['po_number']}"[:20]
+                ap_import_name = f"AP-{po_info['po_number']}"[:20]
+
+                # 1. Submit BOTH YARA tools back-to-back so YARA processes them in parallel
+                submit_yara_upc_tool(page, LL_TOOL_URL, "Listing Loader V2", ll_import_name, upcs)
+                submit_yara_upc_tool(page, AP_TOOL_URL, "Add Product V2", ap_import_name, upcs)
+
+                # 2. Download & upload Listing Loader V2
+                ll_path, ll_orig_name = wait_and_download_yara_batch(page, ll_import_name)
+                upload_labeled_file_to_drive(
+                    drive_service,
+                    ll_path,
+                    LISTING_LOADER_FOLDER_ID,
+                    f"{base_label}_{ll_orig_name}",
+                )
+
+                # 3. Download & upload Add Product V2
+                ap_path, ap_orig_name = wait_and_download_yara_batch(page, ap_import_name)
+                upload_labeled_file_to_drive(
+                    drive_service,
+                    ap_path,
+                    ADD_PRODUCT_FOLDER_ID,
+                    f"{base_label}_{ap_orig_name}",
+                )
+
+                processed_state[unique_key] = {
+                    "agent": task["agent"],
+                    "po": po_info["po_number"],
+                    "column": po_info["target_col"],
+                    "upc_count": len(upcs),
+                    "processed_at": datetime.now(PHT).strftime("%Y-%m-%d %H:%M:%S PHT"),
+                }
+                state_file_id = save_processed_state(drive_service, state_file_id, processed_state)
+
+            except RuntimeError as auth_err:
+                print(str(auth_err))
                 break
-
-            title = task.get("title", "")
-            brand = task.get("brand", "Unknown Brand")
-            assignee = task.get("assignee", "")
-            assigned_date = task.get("assigned_date", "")
-            due_date = task.get("due_date", "")
-            bc_url = task.get("basecamp_url", "")
-
-            # Step 1: Skip LL Result & Listing Loader tasks
-            if should_skip_task(title):
-                print(f"⏭️ Skipping non-DD task: {title}")
+            except Exception as task_err:
+                print(f"⚠️ Error processing To-do {task['todo_id']} ({task['brand']}): {task_err}")
                 continue
-
-            inspected += 1
-            print(
-                f"🌐 Opening Basecamp To-do for [{assignee}] ({brand}) | "
-                f"Assigned: {assigned_date} | Due: {due_date} -> {bc_url}"
-            )
-
-            # Step 2: Find DD attachment inside the matching Column/PO message block
-            dd_data = extract_dd_from_basecamp(bc_page, bc_url, DOWNLOAD_DIR)
-            if not dd_data:
-                print(f"⚠️ No valid DD file / target column found in Basecamp thread for {bc_url}. Skipping.")
-                continue
-
-            # Step 3: Extract UPCs from target column
-            upcs = extract_upcs_from_excel(dd_data["file_path"], dd_data["column"])
-            if not upcs:
-                print(f"⚠️ 0 UPCs found in Column {dd_data['column']} for {dd_data['po']}.")
-                continue
-
-            # Step 4: Submit to YARA (Listing Loader V2 & Add Product V2)
-            import_names = submit_to_yara(yara_page, dd_data["po"], upcs)
-
-            # Step 5: Wait for completion & download result files
-            result_files = wait_and_download_yara_results(yara_page, import_names, RESULTS_DIR)
-
-            # Step 6: Upload downloaded result files to Google Drive
-            if result_files:
-                upload_results_to_drive(drive_service, result_files, brand, dd_data["po"])
 
         browser.close()
 
 
 if __name__ == "__main__":
-    # Example task list structure fed from your Tracker sheet/scraper
-    sample_tasks = [
-        {
-            "title": "Dovetail S27 PBs",
-            "brand": "Dovetail Workwear",
-            "assignee": "Mark Vincen",
-            "assigned_date": "12/16/2026",
-            "due_date": "1/1/2027",
-            "basecamp_url": "https://3.basecamp.com/3354094/buckets/4749225/todos/10025423238",
-        }
-    ]
-    run_pipeline(sample_tasks)
+    run_po_yara_pipeline()
