@@ -1,0 +1,37 @@
+name: YARA PO Listing Loader & Add Product
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: yara-po-automation
+  cancel-in-progress: false
+
+jobs:
+  run-po-upc-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies & Playwright Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install playwright openpyxl google-api-python-client google-auth google-auth-oauthlib google-auth-httplib2 httplib2
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Run YARA PO UPC Automation
+        env:
+          YARA_EMAIL: ${{ secrets.YARA_EMAIL }}
+          YARA_PASSWORD: ${{ secrets.YARA_PASSWORD }}
+          BASECAMP_EMAIL: ${{ secrets.BASECAMP_EMAIL }}
+          BASECAMP_PASSWORD: ${{ secrets.BASECAMP_PASSWORD }}
+          GOOGLE_TOKEN_PICKLE_B64: ${{ secrets.GOOGLE_TOKEN_PICKLE_B64 }}
+        run: python yara_po_automation.py
