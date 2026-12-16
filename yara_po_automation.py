@@ -72,7 +72,48 @@ def get_google_services():
 
     drive_service = build("drive", "v3", credentials=creds)
     sheets_service = build("sheets", "v4", credentials=creds)
-    return drive_service, sheets_service
+    gmail_service = build("gmail", "v1", credentials=creds)
+    return drive_service, sheets_service, gmail_service
+
+
+def fetch_basecamp_verification_code(gmail_service, sent_after_epoch, timeout_sec=90):
+    """
+    Polls Gmail for the 6-digit Basecamp/37signals email verification code
+    received after `sent_after_epoch`.
+    """
+    print("📧 Checking Gmail for Basecamp verification code...")
+    deadline = time.time() + timeout_sec
+    query = f"(from:37signals.com OR from:basecamp.com) newer_than:1d"
+
+    while time.time() < deadline:
+        try:
+            res = gmail_service.users().messages().list(userId="me", q=query, maxResults=5).execute()
+            messages = res.get("messages", [])
+            for msg_meta in messages:
+                msg = gmail_service.users().messages().get(userId="me", id=msg_meta["id"], format="full").execute()
+                internal_date_sec = int(msg.get("internalDate", 0)) / 1000.0
+                if internal_date_sec < (sent_after_epoch - 15):
+                    continue
+
+                snippet = msg.get("snippet", "")
+                headers = msg.get("payload", {}).get("headers", [])
+                subject = next((h["value"] for h in headers if h["name"].lower() == "subject"), "")
+                combined = f"{subject} {snippet}"
+
+                # Extract 6-digit or 8-character verification code
+                code_match = re.search(r"\b(\d{6})\b", combined)
+                if code_match:
+                    code = code_match.group(1)
+                    print(f"🔑 Found Basecamp verification code in Gmail: {code}")
+                    return code
+        except Exception as e:
+            raise RuntimeError(
+                f"🛑 Could not read Gmail for Basecamp verification code (check Gmail API/scope): {e}"
+            )
+
+        time.sleep(5)
+
+    raise TimeoutError("🛑 Timed out waiting 90s for Basecamp verification code email in Gmail.")
 
 
 def load_processed_state(drive_service):
@@ -252,11 +293,10 @@ def extract_upcs_from_dd(xlsx_path, target_col_letter):
     return extracted_upcs
 
 
-def login_basecamp_once(page):
+def login_basecamp_once(page, gmail_service):
     """
-    Logs into Basecamp ONCE per run and verifies success.
-    Immediately aborts if blocked, CAPTCHA-challenged, or redirected back to login
-    so the account is never spammed with repeated login attempts.
+    Logs into Basecamp ONCE per run. If Basecamp triggers email device verification,
+    automatically reads the 6-digit code from Gmail and completes verification.
     """
     bc_email = os.environ.get("BASECAMP_EMAIL", "").strip()
     bc_pass = os.environ.get("BASECAMP_PASSWORD", "").strip()
@@ -284,6 +324,7 @@ def login_basecamp_once(page):
     password_locator.fill(bc_pass)
     human_pause(0.8, 1.5)
 
+    login_sent_epoch = time.time()
     login_btn = page.get_by_role("button", name="Log in")
     if login_btn.is_visible():
         login_btn.click()
@@ -291,6 +332,22 @@ def login_basecamp_once(page):
         page.locator("button[type='submit'], input[type='submit']").first.click()
 
     page.wait_for_timeout(4500)
+
+    # Handle 37signals new-device email verification automatically via Gmail
+    if "email_verification" in page.url:
+        code = fetch_basecamp_verification_code(gmail_service, login_sent_epoch, timeout_sec=90)
+        code_input = page.locator("input[type='text'], input[type='number'], input[name*='code' i]").first
+        code_input.wait_for(state="visible", timeout=10000)
+        code_input.fill(code)
+        human_pause(0.8, 1.5)
+
+        submit_btn = page.locator("button[type='submit'], input[type='submit']").first
+        if submit_btn.is_visible():
+            submit_btn.click()
+        else:
+            code_input.press("Enter")
+
+        page.wait_for_timeout(4500)
 
     if "launchpad.37signals.com" in page.url:
         snippet = page.locator("body").inner_text()[:250].replace("\n", " ")
@@ -303,11 +360,7 @@ def login_basecamp_once(page):
 
 
 def download_basecamp_xlsx(page, task):
-    """
-    Finds and downloads the latest .xlsx attachment on a Basecamp To-do page,
-    supporting both direct .xlsx links and Basecamp attachment download buttons.
-    """
-    # Check direct .xlsx links or Basecamp's standard attachment download anchors
+    """Finds and downloads the latest .xlsx attachment on a Basecamp To-do page."""
     candidates = page.locator(
         "a[href*='.xlsx' i], "
         "a[download*='.xlsx' i], "
@@ -483,7 +536,7 @@ def upload_labeled_file_to_drive(drive_service, local_path, folder_id, labeled_n
 
 
 def run_po_yara_pipeline():
-    drive_service, sheets_service = get_google_services()
+    drive_service, sheets_service, gmail_service = get_google_services()
     state_file_id, processed_state = load_processed_state(drive_service)
 
     tasks = get_pending_tracker_tasks(sheets_service)
@@ -504,9 +557,9 @@ def run_po_yara_pipeline():
         )
         page = context.new_page()
 
-        # Authenticate ONCE per service at startup
+        # Authenticate ONCE per service at startup (with auto-Gmail 2FA for Basecamp)
         login_yara_once(page)
-        login_basecamp_once(page)
+        login_basecamp_once(page, gmail_service)
 
         for task in tasks:
             try:
