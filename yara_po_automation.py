@@ -6,6 +6,7 @@ import time
 import random
 import base64
 import pickle
+import hashlib
 import openpyxl
 import httplib2
 from datetime import datetime, timezone, timedelta
@@ -232,6 +233,7 @@ def get_pending_tracker_tasks(sheets_service):
         normalized_url = normalize_basecamp_url(bc_url)
         todo_match = re.search(r"/todos/(\d+)", normalized_url)
         todo_id = todo_match.group(1) if todo_match else str(idx)
+        force_rerun = "rerun" in remarks.lower() or "re-run" in remarks.lower()
 
         tasks.append({
             "row_num": idx,
@@ -243,6 +245,7 @@ def get_pending_tracker_tasks(sheets_service):
             "remarks": remarks,
             "date_assigned": date_assigned_str,
             "due_date": due_date_str,
+            "force_rerun": force_rerun,
         })
 
     tasks.sort(key=lambda t: t["row_num"])
@@ -493,6 +496,7 @@ def parse_basecamp_po_details(page, task):
         "target_col": target_col,
         "po_number": po_number,
         "dd_path": dd_path,
+        "dd_filename": dd_filename,
     }
 
 
@@ -666,7 +670,31 @@ def execute_resumable(request, max_attempts=6):
     return response
 
 
-def upload_labeled_file_to_drive(drive_service, local_path, folder_id, labeled_name):
+def upload_labeled_file_to_drive(drive_service, local_path, folder_id, base_prefix, orig_filename):
+    """
+    Trashes any previous outdated file for the same '{Agent} - {PO} - {Brand}' in folder_id,
+    then uploads the fresh file cleanly so agents always get the latest version.
+    """
+    labeled_name = f"{base_prefix}_{orig_filename}"
+    safe_prefix = base_prefix.replace("'", "\\'")
+
+    try:
+        existing = drive_service.files().list(
+            q=f"name contains '{safe_prefix}_' and '{folder_id}' in parents and trashed=false",
+            fields="files(id, name)",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        ).execute().get("files", [])
+        for old_file in existing:
+            drive_service.files().update(
+                fileId=old_file["id"],
+                body={"trashed": True},
+                supportsAllDrives=True,
+            ).execute()
+            print(f"♻️ Replaced outdated Drive file: {old_file['name']}")
+    except Exception as e:
+        print(f"⚠️ Could not clean old file for '{base_prefix}': {e}")
+
     with open(local_path, "rb") as f:
         data = f.read()
 
@@ -746,15 +774,22 @@ def run_po_yara_pipeline():
                 if not po_info:
                     continue
 
-                unique_key = f"{task['todo_id']}_{po_info['po_number']}_{po_info['target_col']}"
-                if unique_key in processed_state:
-                    print(f"⏭️ Already processed {unique_key}. Skipping.")
-                    continue
-
                 upcs = extract_upcs_from_dd(po_info["dd_path"], po_info["target_col"])
                 if not upcs:
                     print(f"⚠️ 0 UPCs found in Column {po_info['target_col']} for {po_info['po_number']}.")
                     continue
+
+                # Compute MD5 fingerprint of extracted UPCs to detect any data changes
+                upc_fingerprint = hashlib.md5(",".join(sorted(upcs)).encode("utf-8")).hexdigest()
+                unique_key = f"{task['todo_id']}_{po_info['po_number']}_{po_info['target_col']}"
+                prev_record = processed_state.get(unique_key)
+
+                if not task["force_rerun"] and prev_record and prev_record.get("upc_hash") == upc_fingerprint:
+                    print(f"⏭️ Unchanged UPCs ({len(upcs)}) for {unique_key}. Skipping.")
+                    continue
+
+                if prev_record:
+                    print(f"🔄 Data updated for {unique_key}! Re-running YARA and replacing Drive files...")
 
                 base_label = f"{task['agent']} - {po_info['po_number']} - {task['brand']}"
                 ll_import_name = f"LL-{po_info['po_number']}"[:20]
@@ -764,29 +799,33 @@ def run_po_yara_pipeline():
                 submit_yara_upc_tool(page, LL_TOOL_URL, "Listing Loader V2", ll_import_name, upcs)
                 submit_yara_upc_tool(page, AP_TOOL_URL, "Add Product V2", ap_import_name, upcs)
 
-                # 2. Download & upload Listing Loader V2
+                # 2. Download & upload Listing Loader V2 (replacing any older version)
                 ll_path, ll_orig_name = wait_and_download_yara_batch(page, ll_import_name)
                 upload_labeled_file_to_drive(
                     drive_service,
                     ll_path,
                     LISTING_LOADER_FOLDER_ID,
-                    f"{base_label}_{ll_orig_name}",
+                    base_label,
+                    ll_orig_name,
                 )
 
-                # 3. Download & upload Add Product V2
+                # 3. Download & upload Add Product V2 (replacing any older version)
                 ap_path, ap_orig_name = wait_and_download_yara_batch(page, ap_import_name)
                 upload_labeled_file_to_drive(
                     drive_service,
                     ap_path,
                     ADD_PRODUCT_FOLDER_ID,
-                    f"{base_label}_{ap_orig_name}",
+                    base_label,
+                    ap_orig_name,
                 )
 
                 processed_state[unique_key] = {
                     "agent": task["agent"],
                     "po": po_info["po_number"],
                     "column": po_info["target_col"],
+                    "dd_filename": po_info["dd_filename"],
                     "upc_count": len(upcs),
+                    "upc_hash": upc_fingerprint,
                     "processed_at": datetime.now(PHT).strftime("%Y-%m-%d %H:%M:%S PHT"),
                 }
                 state_file_id = save_drive_json(drive_service, state_file_id, STATE_FILE_NAME, processed_state)
