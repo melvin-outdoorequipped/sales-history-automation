@@ -29,7 +29,24 @@ DOWNLOADS_URL = f"{YARA_BASE_URL}/downloads?page=1&filter=&category=&status="
 # Optional: Set AGENT_FILTER = "Melvin" to run only Melvin's POs, or "" to run ALL agents
 AGENT_FILTER = os.environ.get("AGENT_FILTER", "").strip()
 
+# True = ONLY run tasks where Date Assigned or Due Date is TODAY (PHT)
+# False = Run TODAY's tasks FIRST as priority, then process older open tasks
+ONLY_TODAY = True
+
 PHT = timezone(timedelta(hours=8))
+
+
+def parse_sheet_date(date_str):
+    """Parses sheet date strings like '9/7/2026' or '2026-09-07' into a date object."""
+    if not date_str:
+        return None
+    clean = str(date_str).strip().split(" ")[0]
+    for fmt in ("%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(clean, fmt).date()
+        except ValueError:
+            continue
+    return None
 
 
 def get_google_services():
@@ -92,10 +109,12 @@ def get_pending_tracker_tasks(sheets_service):
     Reads Tracker Sheet:
     Col D (idx 3): Task
     Col E (idx 4): Brand
+    Col F (idx 5): Date Assigned
     Col G (idx 6): Agent
+    Col H (idx 7): Due Date
     Col J (idx 9): Remarks
     Col L (idx 11): Status
-    Col M (idx 12): Basecamp URL / ID
+    Col M (idx 12): BC Links
     """
     range_name = f"'{TRACKER_SHEET_NAME}'!A2:M"
     result = sheets_service.spreadsheets().values().get(
@@ -104,6 +123,9 @@ def get_pending_tracker_tasks(sheets_service):
     ).execute()
     rows = result.get("values", [])
 
+    today_pht = datetime.now(PHT).date()
+    print(f"📅 Today's Date (PHT): {today_pht.strftime('%m/%d/%Y')}")
+
     tasks = []
     for idx, row in enumerate(rows, start=2):
         def col(i):
@@ -111,7 +133,9 @@ def get_pending_tracker_tasks(sheets_service):
 
         task_type = col(3)
         brand = col(4)
+        date_assigned_str = col(5)
         agent = col(6) or "Unassigned"
+        due_date_str = col(7)
         remarks = col(9)
         status = col(11).lower()
         bc_url = col(12)
@@ -121,6 +145,13 @@ def get_pending_tracker_tasks(sheets_service):
         if "complete" in status or "cancel" in status:
             continue
         if AGENT_FILTER and AGENT_FILTER.lower() not in agent.lower():
+            continue
+
+        assigned_date = parse_sheet_date(date_assigned_str)
+        due_date = parse_sheet_date(due_date_str)
+        is_today_prio = (assigned_date == today_pht) or (due_date == today_pht)
+
+        if ONLY_TODAY and not is_today_prio:
             continue
 
         todo_match = re.search(r"/todos/(\d+)", bc_url)
@@ -134,7 +165,13 @@ def get_pending_tracker_tasks(sheets_service):
             "brand": brand or "UnknownBrand",
             "task_type": task_type,
             "remarks": remarks,
+            "date_assigned": date_assigned_str,
+            "due_date": due_date_str,
+            "is_today_prio": is_today_prio,
         })
+
+    # Sort so today's Assigned / Due Date tasks always run first
+    tasks.sort(key=lambda t: (not t["is_today_prio"], t["row_num"]))
     return tasks
 
 
@@ -243,7 +280,11 @@ def parse_basecamp_po_details(page, task):
     """
     Opens Basecamp To-do URL, extracts Column Letter, PO #, and downloads the DD .xlsx file.
     """
-    print(f"🌐 Opening Basecamp To-do for [{task['agent']}] ({task['brand']}): {task['bc_url']}")
+    prio_tag = "🔥 PRIO (Today)" if task["is_today_prio"] else "Backlog"
+    print(
+        f"🌐 [{prio_tag}] Opening Basecamp To-do for [{task['agent']}] ({task['brand']}) "
+        f"| Assigned: {task['date_assigned'] or 'N/A'} | Due: {task['due_date'] or 'N/A'} -> {task['bc_url']}"
+    )
     page.goto(task["bc_url"], wait_until="domcontentloaded", timeout=60000)
     page.wait_for_timeout(3000)
 
@@ -394,7 +435,8 @@ def run_po_yara_pipeline():
     state_file_id, processed_state = load_processed_state(drive_service)
 
     tasks = get_pending_tracker_tasks(sheets_service)
-    print(f"📋 Found {len(tasks)} open Tracker tasks to inspect.")
+    prio_count = sum(1 for t in tasks if t["is_today_prio"])
+    print(f"📋 Found {len(tasks)} open Tracker tasks to inspect ({prio_count} Today Prio).")
     if not tasks:
         return
 
