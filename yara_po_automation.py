@@ -974,6 +974,33 @@ def execute_resumable(request, max_attempts=6):
             time.sleep(wait)
     return response
 
+def login_yara_once(page):
+    """Logs into YARA if not already authenticated via saved session state."""
+    email = os.environ.get("YARA_EMAIL", "").strip()
+    password = os.environ.get("YARA_PASSWORD", "").strip()
+    if not email or not password:
+        raise ValueError("❌ YARA_EMAIL / YARA_PASSWORD secrets are missing!")
+
+    for attempt in range(1, 4):
+        try:
+            page.goto(LL_TOOL_URL, wait_until="domcontentloaded", timeout=90000)
+            break
+        except PWTimeout:
+            if attempt == 3:
+                raise
+            print(f"⚠️ YARA load timed out (attempt {attempt}/3). Retrying in 5s...")
+            time.sleep(5)
+
+    human_pause(1.0, 2.0)
+    if page.locator("input[type='password']").is_visible():
+        print("🔐 Signing into YARA (single session login)...")
+        page.locator("input[type='email'], input[name='email'], input[type='text']").first.fill(email)
+        page.locator("input[type='password']").first.fill(password)
+        page.locator("button[type='submit'], button:has-text('Sign In'), button:has-text('Login')").first.click()
+        page.locator("input[type='password']").wait_for(state="detached", timeout=30000)
+        human_pause(1.0, 1.5)
+        print("✅ YARA session verified!")
+
 
 def upload_labeled_file_to_drive(drive_service, local_path, folder_id, base_prefix, orig_filename):
     """
