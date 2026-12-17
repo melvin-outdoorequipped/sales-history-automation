@@ -1096,11 +1096,11 @@ def run_po_yara_pipeline():
             context_kwargs["storage_state"] = saved_storage_state
 
         context = browser.new_context(**context_kwargs)
-        page = context.new_page()
+        bc_page = context.new_page()
+        yara_page = context.new_page()
 
-        # Diagnostics: show which requests fail / which console errors fire (helps pinpoint stalls)
-        page.on("requestfailed", lambda r: print(f"🧪 requestfailed: {r.url[:120]} {r.failure}"))
-        page.on("console", lambda m: print(f"🧪 console error: {m.text[:150]}") if m.type == "error" else None)
+        # Stop YARA's background Socket.io polling from stalling/looping in headless CI
+        yara_page.route("**/socket.io/**", lambda route: route.abort())
 
         def handle_dialog(dialog):
             if re.search(r"delete|remove|trash", dialog.message, re.IGNORECASE):
@@ -1108,21 +1108,22 @@ def run_po_yara_pipeline():
             else:
                 dialog.accept()
 
-        page.on("dialog", handle_dialog)
+        bc_page.on("dialog", handle_dialog)
+        yara_page.on("dialog", handle_dialog)
 
         session_file_id = ensure_basecamp_session(
             context,
-            page,
+            bc_page,
             gmail_service,
             drive_service,
             session_file_id,
             had_saved_session=bool(saved_storage_state),
         )
-        login_yara_once(page)
+        login_yara_once(yara_page)
 
         for task in tasks:
             try:
-                po_info = parse_basecamp_po_details(page, task)
+                po_info = parse_basecamp_po_details(bc_page, task)
                 if not po_info:
                     continue
 
@@ -1173,15 +1174,15 @@ def run_po_yara_pipeline():
                 ap_import_name = f"AP-{po_info['po_number']}"[:20]
 
                 # 1. Submit Listing Loader V2 & Add Product V2 back-to-back in parallel
-                submit_yara_upc_tool(page, LL_TOOL_URL, "Listing Loader V2", ll_import_name, upcs, id_type=id_type, marketplace=marketplace)
-                submit_yara_upc_tool(page, AP_TOOL_URL, "Add Product V2", ap_import_name, upcs, id_type=id_type, marketplace=marketplace)
+                submit_yara_upc_tool(yara_page, LL_TOOL_URL, "Listing Loader V2", ll_import_name, upcs, id_type=id_type, marketplace=marketplace)
+                submit_yara_upc_tool(yara_page, AP_TOOL_URL, "Add Product V2", ap_import_name, upcs, id_type=id_type, marketplace=marketplace)
 
                 # 2. Download & upload Listing Loader V2
-                ll_path, ll_orig_name = wait_and_download_yara_batch(page, ll_import_name)
+                ll_path, ll_orig_name = wait_and_download_yara_batch(yara_page, ll_import_name)
                 upload_labeled_file_to_drive(drive_service, ll_path, LISTING_LOADER_FOLDER_ID, base_label, ll_orig_name)
 
                 # 3. Download & upload Add Product V2
-                ap_path, ap_orig_name = wait_and_download_yara_batch(page, ap_import_name)
+                ap_path, ap_orig_name = wait_and_download_yara_batch(yara_page, ap_import_name)
                 upload_labeled_file_to_drive(drive_service, ap_path, ADD_PRODUCT_FOLDER_ID, base_label, ap_orig_name)
 
                 # 4. Extract ONE combined ASIN batch from the Listing Loader file
@@ -1192,17 +1193,17 @@ def run_po_yara_pipeline():
                     apg_import_name = f"APG-{po_info['po_number']}"[:20]
                     ac_import_name = f"AC-{po_info['po_number']}"[:20]
 
-                    submit_yara_asin_tool(page, GET_DIM_TOOL_URL, "Get Dimensions", gd_import_name, combined_asins, marketplace=marketplace)
-                    submit_yara_asin_tool(page, AMZ_PAGE_TOOL_URL, "Amazon Page", apg_import_name, combined_asins, marketplace=marketplace)
-                    submit_yara_asin_tool(page, ASIN_CHECK_TOOL_URL, "ASIN Checker lite V2", ac_import_name, combined_asins, marketplace=marketplace)
+                    submit_yara_asin_tool(yara_page, GET_DIM_TOOL_URL, "Get Dimensions", gd_import_name, combined_asins, marketplace=marketplace)
+                    submit_yara_asin_tool(yara_page, AMZ_PAGE_TOOL_URL, "Amazon Page", apg_import_name, combined_asins, marketplace=marketplace)
+                    submit_yara_asin_tool(yara_page, ASIN_CHECK_TOOL_URL, "ASIN Checker lite V2", ac_import_name, combined_asins, marketplace=marketplace)
 
-                    gd_path, gd_orig_name = wait_and_download_yara_batch(page, gd_import_name)
+                    gd_path, gd_orig_name = wait_and_download_yara_batch(yara_page, gd_import_name)
                     upload_labeled_file_to_drive(drive_service, gd_path, GET_DIM_FOLDER_ID, base_label, gd_orig_name)
 
-                    apg_path, apg_orig_name = wait_and_download_yara_batch(page, apg_import_name)
+                    apg_path, apg_orig_name = wait_and_download_yara_batch(yara_page, apg_import_name)
                     upload_labeled_file_to_drive(drive_service, apg_path, AMZ_PAGE_FOLDER_ID, base_label, apg_orig_name)
 
-                    ac_path, ac_orig_name = wait_and_download_yara_batch(page, ac_import_name)
+                    ac_path, ac_orig_name = wait_and_download_yara_batch(yara_page, ac_import_name)
                     upload_labeled_file_to_drive(drive_service, ac_path, ASIN_CHECK_FOLDER_ID, base_label, ac_orig_name)
                 else:
                     print(f"ℹ️ 0 ASINs to run for Get Dimensions / Amazon Page / ASIN Checker on {po_info['po_number']}.")
