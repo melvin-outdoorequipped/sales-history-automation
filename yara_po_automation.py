@@ -269,38 +269,73 @@ def col_letter_to_index(col_str):
     return col_num - 1
 
 
+def clean_product_id(raw_val, id_type):
+    """
+    Python equivalent of Excel =TEXT(A1, "000000000000") for UPCs.
+    Strips .0 / spaces / dashes and zero-pads UPCs to 12 digits (EANs to 13 digits).
+    """
+    if raw_val is None:
+        return ""
+    if isinstance(raw_val, (int, float)):
+        s = f"{int(raw_val)}"
+    else:
+        s = re.sub(r"\.0$", "", str(raw_val).strip())
+        digits_only = re.sub(r"\D", "", s)
+        if digits_only:
+            s = digits_only
+
+    if not s:
+        return ""
+
+    if id_type == "EAN":
+        return s.zfill(13) if len(s) <= 13 else s
+    # Default: UPC -> always pad to 12 digits
+    return s.zfill(12) if len(s) <= 12 else s
+
+
 def extract_upcs_from_dd(xlsx_path, target_col_letter):
-    """Finds the 'UPC' header row and extracts all UPCs where target_col_letter has > 0 or non-empty value."""
+    """
+    Finds the 'UPC' or 'EAN' header row and extracts all IDs where target_col_letter
+    has > 0 or a non-empty value. Zero-pads UPCs to 12 digits and auto-detects EAN.
+    Returns: (extracted_ids, id_type)
+    """
     wb = openpyxl.load_workbook(xlsx_path, data_only=True, read_only=True)
     target_idx = col_letter_to_index(target_col_letter)
-    extracted_upcs = []
+    extracted_ids = []
+    detected_type = "UPC"
 
     for sheet_name in wb.sheetnames:
         ws = wb[sheet_name]
-        upc_idx = None
+        id_idx = None
         header_row_num = None
 
         for r_idx, row in enumerate(ws.iter_rows(max_row=25, values_only=True), start=1):
             if not row:
                 continue
             for c_idx, val in enumerate(row):
-                if val is not None and str(val).strip().upper() in ("UPC", "UPC CODE", "UPC/EAN"):
-                    upc_idx = c_idx
+                if val is None:
+                    continue
+                hdr = str(val).strip().upper()
+                if hdr in ("UPC", "UPC CODE", "UPC/EAN", "EAN", "EAN CODE", "EAN-13"):
+                    id_idx = c_idx
                     header_row_num = r_idx
+                    if "EAN" in hdr and "UPC" not in hdr:
+                        detected_type = "EAN"
                     break
-            if upc_idx is not None:
+            if id_idx is not None:
                 break
 
-        if upc_idx is None:
+        if id_idx is None:
             continue
 
+        raw_values = []
         for row in ws.iter_rows(min_row=header_row_num + 1, values_only=True):
-            if not row or len(row) <= max(upc_idx, target_idx):
+            if not row or len(row) <= max(id_idx, target_idx):
                 continue
-            raw_upc = row[upc_idx]
+            raw_id = row[id_idx]
             flag_val = row[target_idx]
 
-            if raw_upc is None or flag_val is None:
+            if raw_id is None or flag_val is None:
                 continue
 
             flag_str = str(flag_val).strip()
@@ -312,15 +347,27 @@ def extract_upcs_from_dd(xlsx_path, target_col_letter):
             except ValueError:
                 pass
 
-            upc_clean = re.sub(r"\.0$", "", str(raw_upc).strip())
-            if upc_clean and upc_clean not in extracted_upcs:
-                extracted_upcs.append(upc_clean)
+            raw_values.append(raw_id)
 
-        if extracted_upcs:
+        # If header was generic (e.g., UPC/EAN) but majority of IDs are 13 digits, switch to EAN
+        if raw_values and detected_type == "UPC":
+            len_13 = sum(
+                1 for v in raw_values
+                if len(re.sub(r"\D", "", f"{int(v)}" if isinstance(v, (int, float)) else re.sub(r"\.0$", "", str(v)))) == 13
+            )
+            if len_13 > len(raw_values) / 2:
+                detected_type = "EAN"
+
+        for raw_id in raw_values:
+            cleaned = clean_product_id(raw_id, detected_type)
+            if cleaned and cleaned not in extracted_ids:
+                extracted_ids.append(cleaned)
+
+        if extracted_ids:
             break
 
     wb.close()
-    return extracted_upcs
+    return extracted_ids, detected_type
 
 
 def ensure_basecamp_session(context, page, gmail_service, drive_service, session_file_id, had_saved_session):
@@ -525,9 +572,12 @@ def login_yara_once(page):
         print("✅ YARA session verified!")
 
 
-def submit_yara_upc_tool(page, tool_url, tool_label, import_name, upc_list):
-    """Submits UPC list to either Listing Loader V2 or Add Product V2."""
-    print(f"🚀 Submitting to {tool_label} | Import Name: '{import_name}' | UPCs: {len(upc_list)}")
+def submit_yara_upc_tool(page, tool_url, tool_label, import_name, id_list, id_type="UPC", marketplace="US"):
+    """Submits UPC/EAN list to Listing Loader V2 or Add Product V2 with the right ID Type & Marketplace."""
+    print(
+        f"🚀 Submitting to {tool_label} | Import Name: '{import_name}' | "
+        f"Type: {id_type} | Market: {marketplace} | IDs: {len(id_list)}"
+    )
     page.goto(tool_url, wait_until="domcontentloaded", timeout=60000)
     human_pause(1.0, 2.0)
 
@@ -538,11 +588,30 @@ def submit_yara_upc_tool(page, tool_url, tool_label, import_name, upc_list):
     import_input.fill(import_name)
 
     selects = page.locator("select")
+    # 1st dropdown: Select Product ID Type (UPC or EAN)
     if selects.count() > 0:
-        selects.first.select_option(label="UPC")
+        selects.nth(0).select_option(label=id_type)
+
+    # 2nd dropdown: Marketplace (US or CA / Canada)
+    if selects.count() > 1:
+        mp_select = selects.nth(1)
+        if marketplace == "CA":
+            for candidate in ("CA", "Canada"):
+                try:
+                    mp_select.select_option(label=candidate)
+                    break
+                except Exception:
+                    continue
+        else:
+            for candidate in ("US", "United States"):
+                try:
+                    mp_select.select_option(label=candidate)
+                    break
+                except Exception:
+                    continue
 
     textarea = page.locator("textarea").first
-    textarea.fill("\n".join(upc_list))
+    textarea.fill("\n".join(id_list))
 
     page.locator("button:has-text('Submit'), button[type='submit']").first.click()
     human_pause(2.0, 3.0)
@@ -780,16 +849,21 @@ def run_po_yara_pipeline():
                 if not po_info:
                     continue
 
-                upcs = extract_upcs_from_dd(po_info["dd_path"], po_info["target_col"])
+                upcs, id_type = extract_upcs_from_dd(po_info["dd_path"], po_info["target_col"])
                 if not upcs:
-                    print(f"⚠️ 0 UPCs found in Column {po_info['target_col']} for {po_info['po_number']}.")
+                    print(f"⚠️ 0 {id_type}s found in Column {po_info['target_col']} for {po_info['po_number']}.")
                     continue
+
+                # Detect Canada marketplace if task name contains standalone "CA" (e.g., "PO CA", "(CA)", "CA-")
+                marketplace = "CA" if re.search(r"\bCA\b", task["task_type"], re.IGNORECASE) else "US"
 
                 now_us = datetime.now(US_TZ)
                 now_str = now_us.strftime("%Y-%m-%d %H:%M:%S")
 
-                # Compute MD5 fingerprint of extracted UPCs to detect any data changes
-                upc_fingerprint = hashlib.md5(",".join(sorted(upcs)).encode("utf-8")).hexdigest()
+                # Compute MD5 fingerprint of extracted IDs + type + marketplace to detect any data changes
+                upc_fingerprint = hashlib.md5(
+                    f"{id_type}:{marketplace}:" .encode("utf-8") + ",".join(sorted(upcs)).encode("utf-8")
+                ).hexdigest()
                 unique_key = f"{task['todo_id']}_{po_info['po_number']}_{po_info['target_col']}"
                 prev_record = processed_state.get(unique_key)
 
@@ -816,7 +890,7 @@ def run_po_yara_pipeline():
                         continue
 
                     if upc_changed:
-                        print(f"🔄 UPCs updated for {unique_key}! Re-running YARA and replacing Drive files...")
+                        print(f"🔄 IDs/type/marketplace updated for {unique_key}! Re-running YARA and replacing Drive files...")
                     else:
                         print(f"🔄 [refresh mode] Re-running {unique_key} ({hours_elapsed:.1f}h / {REFRESH_WINDOW_HOURS:.0f}.0h shift window)...")
 
@@ -825,8 +899,8 @@ def run_po_yara_pipeline():
                 ap_import_name = f"AP-{po_info['po_number']}"[:20]
 
                 # 1. Submit BOTH YARA tools back-to-back so YARA processes them in parallel
-                submit_yara_upc_tool(page, LL_TOOL_URL, "Listing Loader V2", ll_import_name, upcs)
-                submit_yara_upc_tool(page, AP_TOOL_URL, "Add Product V2", ap_import_name, upcs)
+                submit_yara_upc_tool(page, LL_TOOL_URL, "Listing Loader V2", ll_import_name, upcs, id_type=id_type, marketplace=marketplace)
+                submit_yara_upc_tool(page, AP_TOOL_URL, "Add Product V2", ap_import_name, upcs, id_type=id_type, marketplace=marketplace)
 
                 # 2. Download & upload Listing Loader V2 (replacing any older version)
                 ll_path, ll_orig_name = wait_and_download_yara_batch(page, ll_import_name)
@@ -853,6 +927,8 @@ def run_po_yara_pipeline():
                     "agent": task["agent"],
                     "po": po_info["po_number"],
                     "column": po_info["target_col"],
+                    "id_type": id_type,
+                    "marketplace": marketplace,
                     "dd_filename": po_info["dd_filename"],
                     "upc_count": len(upcs),
                     "upc_hash": upc_fingerprint,
