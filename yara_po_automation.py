@@ -1,6 +1,7 @@
 import os
 import io
 import re
+import csv
 import json
 import time
 import random
@@ -22,12 +23,22 @@ TRACKER_SHEET_NAME = "Copy of Task Masterlist - Operations"
 
 LISTING_LOADER_FOLDER_ID = "1_v_AhjYeMMya5f0_OYJoPnv3nYeKZ0f5"
 ADD_PRODUCT_FOLDER_ID = "1J_EXklQzEzfN9lv5478Lr6A2lP1DHtMp"
+ALL_LISTING_FOLDER_ID = "1uUX2OBEJJXBz2m6bmXuI6fLVLlyVdM-E"
+
+# Update these 3 folder IDs if you want each ASIN tool saved in its own separate Drive folder
+GET_DIM_FOLDER_ID = LISTING_LOADER_FOLDER_ID
+AMZ_PAGE_FOLDER_ID = LISTING_LOADER_FOLDER_ID
+ASIN_CHECK_FOLDER_ID = LISTING_LOADER_FOLDER_ID
+
 STATE_FILE_NAME = "_yara_po_processed_state.json"
 SESSION_FILE_NAME = "_yara_basecamp_session.json"
 
 YARA_BASE_URL = "https://yara.outdoorequippedservice.com"
 LL_TOOL_URL = f"{YARA_BASE_URL}/tools/listing-loader-v2"
 AP_TOOL_URL = f"{YARA_BASE_URL}/tools/add-product-v2"
+GET_DIM_TOOL_URL = f"{YARA_BASE_URL}/tools/get-dimensions"
+AMZ_PAGE_TOOL_URL = f"{YARA_BASE_URL}/tools/amazon-page"
+ASIN_CHECK_TOOL_URL = f"{YARA_BASE_URL}/tools/asin-checker-lite-v2"
 DOWNLOADS_URL = f"{YARA_BASE_URL}/downloads?page=1&filter=&category=&status="
 
 # Optional: Set AGENT_FILTER = "Melvin" to run only Melvin's Assigned POs, or "" to run ALL agents
@@ -136,6 +147,135 @@ def save_drive_json(drive_service, file_id, filename, data_dict):
         return created.get("id")
 
 
+def load_latest_all_listing_asins(drive_service):
+    """
+    Finds the newest 'All Listing*.csv' in ALL_LISTING_FOLDER_ID (by modifiedTime desc),
+    downloads it, and returns a set of all existing uppercase ASINs in Manage Inventory.
+    """
+    query = (
+        f"'{ALL_LISTING_FOLDER_ID}' in parents "
+        f"and name contains 'All Listing' "
+        f"and name contains '.csv' "
+        f"and trashed=false"
+    )
+    res = drive_service.files().list(
+        q=query,
+        orderBy="modifiedTime desc",
+        pageSize=5,
+        fields="files(id, name, modifiedTime)",
+        supportsAllDrives=True,
+        includeItemsFromAllDrives=True,
+    ).execute()
+
+    files = res.get("files", [])
+    if not files:
+        print("⚠️ No 'All Listing*.csv' found in All Listing Converted folder.")
+        return set()
+
+    latest = files[0]
+    print(f"📂 Loading latest All Listing CSV: {latest['name']} (modified {latest['modifiedTime']})")
+    raw_bytes = drive_service.files().get_media(fileId=latest["id"]).execute()
+    text = raw_bytes.decode("utf-8", errors="ignore")
+
+    asins = set()
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        return asins
+
+    asin_col = None
+    for col in reader.fieldnames:
+        if col and col.strip().lower() in ("asin1", "asin", "product-id", "asin 1"):
+            asin_col = col
+            break
+    if not asin_col:
+        for col in reader.fieldnames:
+            if col and "asin" in col.strip().lower():
+                asin_col = col
+                break
+
+    if not asin_col:
+        print(f"⚠️ Could not find ASIN column in {latest['name']} (headers: {reader.fieldnames[:10]})")
+        return asins
+
+    for row in reader:
+        val = (row.get(asin_col) or "").strip().upper()
+        if re.fullmatch(r"B[0-9A-Z]{9}", val) or len(val) == 10:
+            asins.add(val)
+
+    print(f"✅ Loaded {len(asins):,} existing ASINs from Manage Inventory ({latest['name']}).")
+    return asins
+
+
+def extract_combined_asins_from_ll(ll_xlsx_path, existing_inventory_asins):
+    """
+    Reads the downloaded Listing Loader .xlsx file and returns ONE combined, deduplicated
+    list of ASINs to run across Get Dimensions, Amazon Page, and ASIN Checker lite V2:
+      - 'UPC Match' tab: include all ASINs.
+      - 'Non UPC Match' tab: SKIP completely.
+      - 'Multiple Matches' tab: for each UPC, include ONLY the ASIN that exists in
+        Manage Inventory (existing_inventory_asins).
+    """
+    wb = openpyxl.load_workbook(ll_xlsx_path, data_only=True, read_only=True)
+    combined_asins = []
+    seen = set()
+
+    def add_asin(val):
+        a = str(val or "").strip().upper()
+        if a and a not in ("-", "N/A", "NONE") and a not in seen:
+            seen.add(a)
+            combined_asins.append(a)
+
+    for sheet_name in wb.sheetnames:
+        name_l = sheet_name.strip().lower()
+
+        if "non" in name_l and "match" in name_l:
+            print(f"⏭️ Skipping Listing Loader tab: '{sheet_name}'")
+            continue
+
+        ws = wb[sheet_name]
+        rows = list(ws.iter_rows(values_only=True))
+        if not rows:
+            continue
+
+        headers = [str(h or "").strip().upper() for h in rows[0]]
+        asin_idx = next((i for i, h in enumerate(headers) if h == "ASIN" or "ASIN" in h), None)
+        id_idx = next(
+            (i for i, h in enumerate(headers) if h in ("PRODUCT ID", "UPC", "EAN", "PRODUCT ID ")),
+            0,
+        )
+        if asin_idx is None:
+            continue
+
+        if "multiple" in name_l:
+            upc_groups = {}
+            for r in rows[1:]:
+                if not r or len(r) <= max(asin_idx, id_idx):
+                    continue
+                upc_val = str(r[id_idx] or "").strip()
+                asin_val = str(r[asin_idx] or "").strip().upper()
+                if not upc_val or not asin_val:
+                    continue
+                upc_groups.setdefault(upc_val, []).append(asin_val)
+
+            matched_count = 0
+            for upc_val, candidates in upc_groups.items():
+                in_inventory = [a for a in candidates if a in existing_inventory_asins]
+                if in_inventory:
+                    add_asin(in_inventory[0])
+                    matched_count += 1
+            print(f"🔎 '{sheet_name}': resolved {matched_count}/{len(upc_groups)} UPCs from Manage Inventory.")
+        else:
+            before = len(combined_asins)
+            for r in rows[1:]:
+                if not r or len(r) <= asin_idx:
+                    continue
+                add_asin(r[asin_idx])
+            print(f"📋 '{sheet_name}': added {len(combined_asins) - before} ASINs.")
+
+    wb.close()
+    return combined_asins
+
+
 def fetch_basecamp_verification_code(gmail_service, sent_after_epoch, timeout_sec=120):
     """
     Polls Gmail for 'Your Basecamp 5 verification code' and extracts the exact
@@ -216,21 +356,17 @@ def get_pending_tracker_tasks(sheets_service):
         if not bc_url or "basecamp.com" not in bc_url:
             continue
 
-        # 1. Process ONLY rows where Status (Col L) is strictly "Assigned"
         if status != "assigned":
             continue
 
-        # 2. Process ONLY rows where Date Assigned (Col F) is today (US Eastern Time)
         assigned_date = parse_sheet_date(date_assigned_str)
         if assigned_date != today_us:
             continue
 
-        # 3. Exclude non-PO tasks
         task_lower = task_type.lower()
         if any(skip in task_lower for skip in ("ll result", "listing loader", "listing concern")):
             continue
 
-        # 4. Require an assigned agent & apply optional AGENT_FILTER
         if not agent:
             continue
         if AGENT_FILTER and AGENT_FILTER.lower() not in agent.lower():
@@ -289,7 +425,6 @@ def clean_product_id(raw_val, id_type):
 
     if id_type == "EAN":
         return s.zfill(13) if len(s) <= 13 else s
-    # Default: UPC -> always pad to 12 digits
     return s.zfill(12) if len(s) <= 12 else s
 
 
@@ -349,7 +484,6 @@ def extract_upcs_from_dd(xlsx_path, target_col_letter):
 
             raw_values.append(raw_id)
 
-        # If header was generic (e.g., UPC/EAN) but majority of IDs are 13 digits, switch to EAN
         if raw_values and detected_type == "UPC":
             len_13 = sum(
                 1 for v in raw_values
@@ -453,7 +587,7 @@ def download_basecamp_dd_xlsx(page, body_text="", target_col="", po_number=""):
     """
     Finds and downloads the target DD / order .xlsx attachment on a Basecamp To-do page:
     1. Highest priority: an .xlsx attachment inside the exact Basecamp message/comment
-       that matches the PO pattern (Column [X] + PO# [Y] / units / $amount).
+       matching the PO pattern (Column [X] + PO# [Y] / units / $amount).
     2. Next priority: an .xlsx filename explicitly mentioned in the thread text.
     3. Next priority: filenames containing 'DD', 'Demand Data', 'Test Order', or 'DFBA'.
     4. Explicitly ignores 'Masterlist', 'LL Result', 'Listing Loader', and 'Listing Data'.
@@ -492,7 +626,7 @@ def download_basecamp_dd_xlsx(page, body_text="", target_col="", po_number=""):
                 continue
         return None, None
 
-    # --- PRIORITY 1: Attachment inside the exact post/comment with "Column XX" + "PO# YY" / units / $ ---
+    # PRIORITY 1: Attachment inside the exact post/comment matching Column + PO# / units / $amount
     if target_col:
         col_re = re.compile(rf"\bColumn\s+{re.escape(target_col)}\b", re.IGNORECASE)
         po_pattern_re = re.compile(
@@ -502,7 +636,6 @@ def download_basecamp_dd_xlsx(page, body_text="", target_col="", po_number=""):
             r"(\b\d+\s+units?\b)|(\$[\d,]+\.\d{2})", re.IGNORECASE
         )
 
-        # Basecamp wraps the main to-do description and each comment in article / div containers
         blocks = page.locator("article, .todo__description, .comment, .formatted_content, .message__body")
         for i in range(blocks.count() - 1, -1, -1):
             blk = blocks.nth(i)
@@ -516,7 +649,7 @@ def download_basecamp_dd_xlsx(page, body_text="", target_col="", po_number=""):
                 if dd_path:
                     return dd_path, fname
 
-    # --- PRIORITY 2 & 3: Fallback to page-wide search (mentioned filename -> DD/Demand Data/Test Order/DFBA) ---
+    # PRIORITY 2 & 3: Fallback page-wide search
     mentioned_files = [
         m.strip().lower()
         for m in re.findall(r"([A-Za-z0-9][A-Za-z0-9 _()&#.,-]*\.xlsx)\b", body_text or "", flags=re.IGNORECASE)
@@ -604,7 +737,7 @@ def parse_basecamp_po_details(page, task):
 
     dd_path, dd_filename = download_basecamp_dd_xlsx(page, body_text, target_col, po_number)
     if not dd_path:
-        print(f"⚠️ No valid DD .xlsx attachment found on Basecamp thread {task['todo_id']} (ignored Masterlist/LL files). Skipping.")
+        print(f"⚠️ No valid DD .xlsx attachment found on Basecamp thread {task['todo_id']}. Skipping.")
         return None
 
     print(f"📥 Downloaded DD file: {dd_filename} (Target Column: {target_col}, PO: {po_number})")
@@ -651,30 +784,64 @@ def submit_yara_upc_tool(page, tool_url, tool_label, import_name, id_list, id_ty
     import_input.fill(import_name)
 
     selects = page.locator("select")
-    # 1st dropdown: Select Product ID Type (UPC or EAN)
     if selects.count() > 0:
         selects.nth(0).select_option(label=id_type)
 
-    # 2nd dropdown: Marketplace (US or CA / Canada)
     if selects.count() > 1:
         mp_select = selects.nth(1)
-        if marketplace == "CA":
-            for candidate in ("CA", "Canada"):
-                try:
-                    mp_select.select_option(label=candidate)
-                    break
-                except Exception:
-                    continue
-        else:
-            for candidate in ("US", "United States"):
-                try:
-                    mp_select.select_option(label=candidate)
-                    break
-                except Exception:
-                    continue
+        candidates = ("CA", "Canada") if marketplace == "CA" else ("US", "United States")
+        for candidate in candidates:
+            try:
+                mp_select.select_option(label=candidate)
+                break
+            except Exception:
+                continue
 
     textarea = page.locator("textarea").first
     textarea.fill("\n".join(id_list))
+
+    page.locator("button:has-text('Submit'), button[type='submit']").first.click()
+    human_pause(2.0, 3.0)
+
+
+def submit_yara_asin_tool(page, tool_url, tool_label, import_name, asin_list, marketplace="US"):
+    """
+    Submits a single combined ASIN batch to Get Dimensions, Amazon Page, or ASIN Checker lite V2.
+    - Amazon Page has no dropdowns (only Import Name + Product IDs textarea).
+    - Get Dimensions & ASIN Checker lite V2 have Product ID Type (ASIN) + Marketplace (US/CA) dropdowns.
+    """
+    print(
+        f"🚀 Submitting to {tool_label} | Import Name: '{import_name}' | "
+        f"Market: {marketplace} | ASINs: {len(asin_list)}"
+    )
+    page.goto(tool_url, wait_until="domcontentloaded", timeout=60000)
+    human_pause(1.0, 2.0)
+
+    if page.locator("input[type='password']").is_visible():
+        raise RuntimeError("🛑 YARA session expired mid-run—halting safely without re-login loop.")
+
+    import_input = page.locator("input[placeholder*='Import' i], input[type='text']").first
+    import_input.fill(import_name)
+
+    selects = page.locator("select")
+    if selects.count() > 0:
+        try:
+            selects.nth(0).select_option(label="ASIN")
+        except Exception:
+            pass
+
+    if selects.count() > 1:
+        mp_select = selects.nth(1)
+        candidates = ("CA", "Canada") if marketplace == "CA" else ("US", "United States")
+        for candidate in candidates:
+            try:
+                mp_select.select_option(label=candidate)
+                break
+            except Exception:
+                continue
+
+    textarea = page.locator("textarea").first
+    textarea.fill("\n".join(asin_list))
 
     page.locator("button:has-text('Submit'), button[type='submit']").first.click()
     human_pause(2.0, 3.0)
@@ -870,6 +1037,9 @@ def run_po_yara_pipeline():
     if not tasks:
         return
 
+    # Load latest Manage Inventory ASINs once per run (for resolving Multiple Matches)
+    existing_inventory_asins = load_latest_all_listing_asins(drive_service)
+
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context_kwargs = {
@@ -886,7 +1056,6 @@ def run_po_yara_pipeline():
         context = browser.new_context(**context_kwargs)
         page = context.new_page()
 
-        # Never auto-accept a delete confirmation dialog
         def handle_dialog(dialog):
             if re.search(r"delete|remove|trash", dialog.message, re.IGNORECASE):
                 dialog.dismiss()
@@ -895,7 +1064,6 @@ def run_po_yara_pipeline():
 
         page.on("dialog", handle_dialog)
 
-        # Verify Basecamp session (uses saved cookies if valid, otherwise logs in + saves cookies)
         session_file_id = ensure_basecamp_session(
             context,
             page,
@@ -917,15 +1085,13 @@ def run_po_yara_pipeline():
                     print(f"⚠️ 0 {id_type}s found in Column {po_info['target_col']} for {po_info['po_number']}.")
                     continue
 
-                # Detect Canada marketplace if task name contains standalone "CA" (e.g., "PO CA", "(CA)", "CA-")
                 marketplace = "CA" if re.search(r"\bCA\b", task["task_type"], re.IGNORECASE) else "US"
 
                 now_us = datetime.now(US_TZ)
                 now_str = now_us.strftime("%Y-%m-%d %H:%M:%S")
 
-                # Compute MD5 fingerprint of extracted IDs + type + marketplace to detect any data changes
                 upc_fingerprint = hashlib.md5(
-                    f"{id_type}:{marketplace}:" .encode("utf-8") + ",".join(sorted(upcs)).encode("utf-8")
+                    f"{id_type}:{marketplace}:".encode("utf-8") + ",".join(sorted(upcs)).encode("utf-8")
                 ).hexdigest()
                 unique_key = f"{task['todo_id']}_{po_info['po_number']}_{po_info['target_col']}"
                 prev_record = processed_state.get(unique_key)
@@ -933,7 +1099,6 @@ def run_po_yara_pipeline():
                 if prev_record and not task["force_rerun"]:
                     upc_changed = prev_record.get("upc_hash") != upc_fingerprint
 
-                    # In "edit" mode (triggered by Status -> Assigned), skip ALL existing processed POs
                     if RUN_MODE != "refresh" and not upc_changed:
                         print(f"⏭️ [edit mode] {unique_key} already processed. Skipping existing PO.")
                         continue
@@ -961,29 +1126,40 @@ def run_po_yara_pipeline():
                 ll_import_name = f"LL-{po_info['po_number']}"[:20]
                 ap_import_name = f"AP-{po_info['po_number']}"[:20]
 
-                # 1. Submit BOTH YARA tools back-to-back so YARA processes them in parallel
+                # 1. Submit Listing Loader V2 & Add Product V2 back-to-back in parallel
                 submit_yara_upc_tool(page, LL_TOOL_URL, "Listing Loader V2", ll_import_name, upcs, id_type=id_type, marketplace=marketplace)
                 submit_yara_upc_tool(page, AP_TOOL_URL, "Add Product V2", ap_import_name, upcs, id_type=id_type, marketplace=marketplace)
 
-                # 2. Download & upload Listing Loader V2 (replacing any older version)
+                # 2. Download & upload Listing Loader V2
                 ll_path, ll_orig_name = wait_and_download_yara_batch(page, ll_import_name)
-                upload_labeled_file_to_drive(
-                    drive_service,
-                    ll_path,
-                    LISTING_LOADER_FOLDER_ID,
-                    base_label,
-                    ll_orig_name,
-                )
+                upload_labeled_file_to_drive(drive_service, ll_path, LISTING_LOADER_FOLDER_ID, base_label, ll_orig_name)
 
-                # 3. Download & upload Add Product V2 (replacing any older version)
+                # 3. Download & upload Add Product V2
                 ap_path, ap_orig_name = wait_and_download_yara_batch(page, ap_import_name)
-                upload_labeled_file_to_drive(
-                    drive_service,
-                    ap_path,
-                    ADD_PRODUCT_FOLDER_ID,
-                    base_label,
-                    ap_orig_name,
-                )
+                upload_labeled_file_to_drive(drive_service, ap_path, ADD_PRODUCT_FOLDER_ID, base_label, ap_orig_name)
+
+                # 4. Extract ONE combined ASIN batch from the Listing Loader file
+                #    ('UPC Match' + inventory-matched 'Multiple Matches'; skips 'Non UPC Match')
+                combined_asins = extract_combined_asins_from_ll(ll_path, existing_inventory_asins)
+                if combined_asins:
+                    gd_import_name = f"GD-{po_info['po_number']}"[:20]
+                    apg_import_name = f"APG-{po_info['po_number']}"[:20]
+                    ac_import_name = f"AC-{po_info['po_number']}"[:20]
+
+                    submit_yara_asin_tool(page, GET_DIM_TOOL_URL, "Get Dimensions", gd_import_name, combined_asins, marketplace=marketplace)
+                    submit_yara_asin_tool(page, AMZ_PAGE_TOOL_URL, "Amazon Page", apg_import_name, combined_asins, marketplace=marketplace)
+                    submit_yara_asin_tool(page, ASIN_CHECK_TOOL_URL, "ASIN Checker lite V2", ac_import_name, combined_asins, marketplace=marketplace)
+
+                    gd_path, gd_orig_name = wait_and_download_yara_batch(page, gd_import_name)
+                    upload_labeled_file_to_drive(drive_service, gd_path, GET_DIM_FOLDER_ID, base_label, gd_orig_name)
+
+                    apg_path, apg_orig_name = wait_and_download_yara_batch(page, apg_import_name)
+                    upload_labeled_file_to_drive(drive_service, apg_path, AMZ_PAGE_FOLDER_ID, base_label, apg_orig_name)
+
+                    ac_path, ac_orig_name = wait_and_download_yara_batch(page, ac_import_name)
+                    upload_labeled_file_to_drive(drive_service, ac_path, ASIN_CHECK_FOLDER_ID, base_label, ac_orig_name)
+                else:
+                    print(f"ℹ️ 0 ASINs to run for Get Dimensions / Amazon Page / ASIN Checker on {po_info['po_number']}.")
 
                 existing_first_seen = (prev_record or {}).get("first_seen_at", now_str)
                 processed_state[unique_key] = {
@@ -994,6 +1170,7 @@ def run_po_yara_pipeline():
                     "marketplace": marketplace,
                     "dd_filename": po_info["dd_filename"],
                     "upc_count": len(upcs),
+                    "asin_count": len(combined_asins),
                     "upc_hash": upc_fingerprint,
                     "first_seen_at": existing_first_seen,
                     "processed_at": now_str,
@@ -1007,7 +1184,6 @@ def run_po_yara_pipeline():
                 print(f"⚠️ Error processing To-do {task['todo_id']} ({task['brand']}): {task_err}")
                 continue
 
-        # Save latest cookies at end of run to keep Basecamp & YARA sessions fresh
         try:
             latest_state = context.storage_state()
             save_drive_json(drive_service, session_file_id, SESSION_FILE_NAME, latest_state)
