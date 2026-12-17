@@ -449,12 +449,80 @@ def ensure_basecamp_session(context, page, gmail_service, drive_service, session
     return session_file_id
 
 
-def download_basecamp_dd_xlsx(page):
+def download_basecamp_dd_xlsx(page, body_text="", target_col="", po_number=""):
     """
-    Finds and downloads the actual DD .xlsx attachment on a Basecamp To-do page,
-    explicitly ignoring 'Masterlist', 'LL Result', or 'Listing Loader' files
-    and prioritizing filenames containing 'DD'.
+    Finds and downloads the target DD / order .xlsx attachment on a Basecamp To-do page:
+    1. Highest priority: an .xlsx attachment inside the exact Basecamp message/comment
+       that matches the PO pattern (Column [X] + PO# [Y] / units / $amount).
+    2. Next priority: an .xlsx filename explicitly mentioned in the thread text.
+    3. Next priority: filenames containing 'DD', 'Demand Data', 'Test Order', or 'DFBA'.
+    4. Explicitly ignores 'Masterlist', 'LL Result', 'Listing Loader', and 'Listing Data'.
     """
+    bad_keywords = ("masterlist", "ll result", "listing loader", "listing data")
+
+    def try_download_from_locator(link_locator):
+        count = link_locator.count()
+        for i in range(count - 1, -1, -1):
+            link = link_locator.nth(i)
+            href = (link.get_attribute("href") or "").lower()
+            dl_attr = (link.get_attribute("download") or "").lower()
+            link_txt = link.inner_text().lower()
+            parent_txt = link.locator("..").inner_text().lower()
+            combined_info = f"{href} {dl_attr} {link_txt} {parent_txt}"
+
+            if ".xlsx" not in combined_info:
+                continue
+            if any(bad in combined_info for bad in bad_keywords):
+                continue
+
+            try:
+                with page.expect_download(timeout=120000) as dl_info:
+                    link.click(force=True)
+                dl = dl_info.value
+                filename = dl.suggested_filename
+                fname_lower = filename.lower()
+                if not fname_lower.endswith(".xlsx"):
+                    continue
+                if any(bad in fname_lower for bad in bad_keywords):
+                    continue
+                dd_path = f"/tmp/{filename}"
+                dl.save_as(dd_path)
+                return dd_path, filename
+            except Exception:
+                continue
+        return None, None
+
+    # --- PRIORITY 1: Attachment inside the exact post/comment with "Column XX" + "PO# YY" / units / $ ---
+    if target_col:
+        col_re = re.compile(rf"\bColumn\s+{re.escape(target_col)}\b", re.IGNORECASE)
+        po_pattern_re = re.compile(
+            rf"(PO\s*#?:?\s*{re.escape(po_number)})|(\b\d+\s+units?\b)|(\$[\d,]+\.\d{{2}})",
+            re.IGNORECASE,
+        ) if po_number and not po_number.startswith("TODO-") else re.compile(
+            r"(\b\d+\s+units?\b)|(\$[\d,]+\.\d{2})", re.IGNORECASE
+        )
+
+        # Basecamp wraps the main to-do description and each comment in article / div containers
+        blocks = page.locator("article, .todo__description, .comment, .formatted_content, .message__body")
+        for i in range(blocks.count() - 1, -1, -1):
+            blk = blocks.nth(i)
+            txt = blk.inner_text()
+            if col_re.search(txt) and po_pattern_re.search(txt):
+                block_links = blk.locator(
+                    "a[href*='.xlsx' i], a[download*='.xlsx' i], "
+                    "a[href*='/attachments/'][href*='download'], figure.attachment a, .attachment a"
+                )
+                dd_path, fname = try_download_from_locator(block_links)
+                if dd_path:
+                    return dd_path, fname
+
+    # --- PRIORITY 2 & 3: Fallback to page-wide search (mentioned filename -> DD/Demand Data/Test Order/DFBA) ---
+    mentioned_files = [
+        m.strip().lower()
+        for m in re.findall(r"([A-Za-z0-9][A-Za-z0-9 _()&#.,-]*\.xlsx)\b", body_text or "", flags=re.IGNORECASE)
+        if not any(bad in m.lower() for bad in bad_keywords)
+    ]
+
     candidates = page.locator(
         "a[href*='.xlsx' i], "
         "a[download*='.xlsx' i], "
@@ -464,9 +532,7 @@ def download_basecamp_dd_xlsx(page):
     )
     count = candidates.count()
 
-    dd_links = []
-    other_valid_links = []
-
+    mentioned_links, dd_links, other_valid_links = [], [], []
     for i in range(count):
         link = candidates.nth(i)
         href = (link.get_attribute("href") or "").lower()
@@ -477,30 +543,27 @@ def download_basecamp_dd_xlsx(page):
 
         if ".xlsx" not in combined_info:
             continue
-
-        if any(bad in combined_info for bad in ("masterlist", "ll result", "listing loader")):
+        if any(bad in combined_info for bad in bad_keywords):
             continue
 
-        if re.search(r"\bdd\b", combined_info):
+        if any(mf in combined_info for mf in mentioned_files):
+            mentioned_links.append(link)
+        elif re.search(r"\bdd\b|demand\s*data|test\s*order|dfba", combined_info):
             dd_links.append(link)
         else:
             other_valid_links.append(link)
 
-    ordered_links = list(reversed(dd_links)) + list(reversed(other_valid_links))
-
-    for link in ordered_links:
+    for link in list(reversed(mentioned_links)) + list(reversed(dd_links)) + list(reversed(other_valid_links)):
         try:
             with page.expect_download(timeout=120000) as dl_info:
                 link.click(force=True)
             dl = dl_info.value
             filename = dl.suggested_filename
             fname_lower = filename.lower()
-
             if not fname_lower.endswith(".xlsx"):
                 continue
-            if any(bad in fname_lower for bad in ("masterlist", "ll result", "listing loader")):
+            if any(bad in fname_lower for bad in bad_keywords):
                 continue
-
             dd_path = f"/tmp/{filename}"
             dl.save_as(dd_path)
             return dd_path, filename
@@ -539,7 +602,7 @@ def parse_basecamp_po_details(page, task):
     po_matches = re.findall(r"\bPO\s*#?:?\s*([A-Z0-9_-]{5,})\b", body_text, flags=re.IGNORECASE)
     po_number = po_matches[-1].upper() if po_matches else f"TODO-{task['todo_id']}"
 
-    dd_path, dd_filename = download_basecamp_dd_xlsx(page)
+    dd_path, dd_filename = download_basecamp_dd_xlsx(page, body_text, target_col, po_number)
     if not dd_path:
         print(f"⚠️ No valid DD .xlsx attachment found on Basecamp thread {task['todo_id']} (ignored Masterlist/LL files). Skipping.")
         return None
