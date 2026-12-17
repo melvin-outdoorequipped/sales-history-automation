@@ -32,6 +32,9 @@ jobs:
           playwright install chromium
           playwright install-deps chromium
 
+      - name: Check YARA connectivity
+        run: curl -I -m 15 https://yara.outdoorequippedservice.com || true
+
       - name: Run YARA PO UPC Automation
         env:
           YARA_EMAIL: ${{ secrets.YARA_EMAIL }}
