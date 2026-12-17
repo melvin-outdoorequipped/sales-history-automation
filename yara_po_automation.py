@@ -33,11 +33,14 @@ DOWNLOADS_URL = f"{YARA_BASE_URL}/downloads?page=1&filter=&category=&status="
 # Optional: Set AGENT_FILTER = "Melvin" to run only Melvin's Assigned POs, or "" to run ALL agents
 AGENT_FILTER = os.environ.get("AGENT_FILTER", "").strip()
 
+# Run mode passed from GitHub Actions workflow_dispatch ("edit" or "refresh")
+RUN_MODE = os.environ.get("RUN_MODE", "edit").strip().lower()
+
 # Safety & Batch Settings
 MAX_TASKS_PER_RUN = 15     # Hard cap per run to avoid burst traffic on Basecamp/YARA
 MIN_DELAY_SEC = 1.5        # Safe human-like pause between Basecamp requests
 MAX_DELAY_SEC = 3.0        # Safe human-like pause between Basecamp requests
-REFRESH_WINDOW_HOURS = 3.0 # Re-run today's assigned POs for 3 hours, then skip unless UPCs change
+REFRESH_WINDOW_HOURS = 3.0 # In "refresh" mode, re-run today's assigned POs for 3 hours, then skip unless UPCs change
 
 # US Eastern Time (handles EST/EDT automatically)
 US_TZ = ZoneInfo("America/New_York")
@@ -194,7 +197,7 @@ def get_pending_tracker_tasks(sheets_service):
     rows = result.get("values", [])
 
     today_us = datetime.now(US_TZ).date()
-    print(f"📅 Today's Date (US Eastern): {today_us.strftime('%m/%d/%Y')}")
+    print(f"📅 Today's Date (US Eastern): {today_us.strftime('%m/%d/%Y')} | Run Mode: {RUN_MODE}")
 
     tasks = []
     for idx, row in enumerate(rows, start=2):
@@ -791,6 +794,13 @@ def run_po_yara_pipeline():
                 prev_record = processed_state.get(unique_key)
 
                 if prev_record and not task["force_rerun"]:
+                    upc_changed = prev_record.get("upc_hash") != upc_fingerprint
+
+                    # In "edit" mode (triggered by Status -> Assigned), skip ALL existing processed POs
+                    if RUN_MODE != "refresh" and not upc_changed:
+                        print(f"⏭️ [edit mode] {unique_key} already processed. Skipping existing PO.")
+                        continue
+
                     first_seen_raw = prev_record.get("first_seen_at") or prev_record.get("processed_at", "")
                     first_seen_clean = re.sub(r"\s+[A-Z]{2,4}$", "", first_seen_raw).strip()
                     try:
@@ -799,7 +809,6 @@ def run_po_yara_pipeline():
                     except Exception:
                         hours_elapsed = 999.0
 
-                    upc_changed = prev_record.get("upc_hash") != upc_fingerprint
                     in_refresh_window = hours_elapsed < REFRESH_WINDOW_HOURS
 
                     if not upc_changed and not in_refresh_window:
@@ -809,7 +818,7 @@ def run_po_yara_pipeline():
                     if upc_changed:
                         print(f"🔄 UPCs updated for {unique_key}! Re-running YARA and replacing Drive files...")
                     else:
-                        print(f"🔄 Refreshing {unique_key} ({hours_elapsed:.1f}h / {REFRESH_WINDOW_HOURS:.0f}.0h shift window)...")
+                        print(f"🔄 [refresh mode] Re-running {unique_key} ({hours_elapsed:.1f}h / {REFRESH_WINDOW_HOURS:.0f}.0h shift window)...")
 
                 base_label = f"{task['agent']} - {po_info['po_number']} - {task['brand']}"
                 ll_import_name = f"LL-{po_info['po_number']}"[:20]
