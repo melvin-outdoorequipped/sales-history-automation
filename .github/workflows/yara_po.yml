@@ -33,7 +33,7 @@ jobs:
           playwright install-deps chromium
 
       - name: Check YARA connectivity
-        run: curl -I -m 15 https://yara.outdoorequippedservice.com || true
+        run: curl -sS -o /dev/null -w "%{http_code} %{time_total}s\n" -m 15 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0" https://yara.outdoorequippedservice.com || true
 
       - name: Run YARA PO UPC Automation
         env:
@@ -44,3 +44,11 @@ jobs:
           GOOGLE_TOKEN_PICKLE_B64: ${{ secrets.GOOGLE_TOKEN_PICKLE_B64 }}
           RUN_MODE: ${{ github.event.inputs.run_mode || 'edit' }}
         run: python -u yara_po_automation.py
+
+      - name: Upload timeout screenshot (if any)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yara-diagnostics
+          path: /tmp/yara_timeout.png
+          if-no-files-found: ignore
