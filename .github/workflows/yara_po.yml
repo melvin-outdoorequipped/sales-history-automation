@@ -2,6 +2,11 @@ name: YARA PO Listing Loader & Add Product
 
 on:
   workflow_dispatch:
+    inputs:
+      run_mode:
+        description: "edit (new Assigned only) or refresh (new + re-run existing POs)"
+        required: false
+        default: "edit"
 
 concurrency:
   group: yara-po-automation
@@ -34,4 +39,5 @@ jobs:
           BASECAMP_EMAIL: ${{ secrets.BASECAMP_EMAIL }}
           BASECAMP_PASSWORD: ${{ secrets.BASECAMP_PASSWORD }}
           GOOGLE_TOKEN_PICKLE_B64: ${{ secrets.GOOGLE_TOKEN_PICKLE_B64 }}
+          RUN_MODE: ${{ github.event.inputs.run_mode || 'edit' }}
         run: python -u yara_po_automation.py
