@@ -756,7 +756,17 @@ def login_yara_once(page):
     if not email or not password:
         raise ValueError("❌ YARA_EMAIL / YARA_PASSWORD secrets are missing!")
 
-    page.goto(LL_TOOL_URL, wait_until="domcontentloaded", timeout=60000)
+    for attempt in range(1, 4):
+        try:
+            page.goto(LL_TOOL_URL, wait_until="commit", timeout=45000)
+            page.wait_for_timeout(4000)
+            break
+        except PWTimeout:
+            if attempt == 3:
+                raise
+            print(f"⚠️ YARA load timed out (attempt {attempt}/3). Retrying in 5s...")
+            time.sleep(5)
+
     human_pause(1.0, 2.0)
     if page.locator("input[type='password']").is_visible():
         print("🔐 Signing into YARA (single session login)...")
