@@ -25,7 +25,7 @@ LISTING_LOADER_FOLDER_ID = "1_v_AhjYeMMya5f0_OYJoPnv3nYeKZ0f5"
 ADD_PRODUCT_FOLDER_ID = "1J_EXklQzEzfN9lv5478Lr6A2lP1DHtMp"
 ALL_LISTING_FOLDER_ID = "1uUX2OBEJJXBz2m6bmXuI6fLVLlyVdM-E"
 
-# Update these 3 folder IDs if you want each ASIN tool saved in its own separate Drive folder
+# Dedicated Drive folders for the 3 ASIN tools
 GET_DIM_FOLDER_ID = "1eELoZYJRL3umGMgs2Ju4RDPtvRE_2KSS"
 AMZ_PAGE_FOLDER_ID = "1w7usPGHfwyxNm_PVTOwQKF6Xicg2FkOj"
 ASIN_CHECK_FOLDER_ID = "126Bx-B7Cvtk-2XosGCYsLSlWfTWTuV_D"
@@ -110,6 +110,21 @@ def safe_reload(page, timeout=60000):
     except PWTimeout:
         pass
     page.wait_for_timeout(3000)
+
+
+def open_yara_tool(page, tool_url, tool_label):
+    """Navigates via the left sidebar inside the SPA to avoid full-page reload loops."""
+    if YARA_BASE_URL in page.url:
+        sidebar_link = page.locator(f"a:has-text('{tool_label}'), button:has-text('{tool_label}')").first
+        try:
+            if sidebar_link.is_visible(timeout=3000):
+                sidebar_link.click()
+                page.wait_for_timeout(2000)
+                return
+        except Exception:
+            pass
+
+    safe_goto(page, tool_url, tool_label)
 
 
 def normalize_basecamp_url(url):
@@ -798,6 +813,7 @@ def login_yara_once(page):
         raise ValueError("❌ YARA_EMAIL / YARA_PASSWORD secrets are missing!")
 
     safe_goto(page, LL_TOOL_URL, "YARA")
+    print(f"🧪 YARA landed on: {page.url}")
     human_pause(1.0, 2.0)
 
     if page.locator("input[type='password']").is_visible():
@@ -816,7 +832,7 @@ def submit_yara_upc_tool(page, tool_url, tool_label, import_name, id_list, id_ty
         f"🚀 Submitting to {tool_label} | Import Name: '{import_name}' | "
         f"Type: {id_type} | Market: {marketplace} | IDs: {len(id_list)}"
     )
-    safe_goto(page, tool_url, tool_label)
+    open_yara_tool(page, tool_url, tool_label)
     human_pause(1.0, 2.0)
 
     if page.locator("input[type='password']").is_visible():
@@ -856,7 +872,7 @@ def submit_yara_asin_tool(page, tool_url, tool_label, import_name, asin_list, ma
         f"🚀 Submitting to {tool_label} | Import Name: '{import_name}' | "
         f"Market: {marketplace} | ASINs: {len(asin_list)}"
     )
-    safe_goto(page, tool_url, tool_label)
+    open_yara_tool(page, tool_url, tool_label)
     human_pause(1.0, 2.0)
 
     if page.locator("input[type='password']").is_visible():
