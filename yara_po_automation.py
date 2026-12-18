@@ -11,6 +11,7 @@ import hashlib
 import openpyxl
 import httplib2
 from datetime import datetime
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 from google.auth.transport.requests import Request
@@ -47,6 +48,10 @@ AGENT_FILTER = os.environ.get("AGENT_FILTER", "").strip()
 # Run mode passed from GitHub Actions workflow_dispatch ("edit" or "refresh")
 RUN_MODE = os.environ.get("RUN_MODE", "edit").strip().lower()
 
+# Blocking YARA's Socket.io traffic can push the SPA into a reload loop (ERR_ABORTED / fill timeouts).
+# Leave OFF unless you have proof you need it. Enable with YARA_BLOCK_SOCKETIO=1.
+BLOCK_SOCKETIO = os.environ.get("YARA_BLOCK_SOCKETIO", "0").strip() == "1"
+
 # Safety & Batch Settings
 MAX_TASKS_PER_RUN = 15     # Hard cap per run to avoid burst traffic on Basecamp/YARA
 MIN_DELAY_SEC = 1.5        # Safe human-like pause between Basecamp requests
@@ -71,40 +76,119 @@ def human_pause(min_sec=MIN_DELAY_SEC, max_sec=MAX_DELAY_SEC):
     time.sleep(random.uniform(min_sec, max_sec))
 
 
+def dump_diagnostics(page, label):
+    """Prints URL + body snippet and saves a screenshot to /tmp/yara_diag_<label>.png (uploaded by the workflow)."""
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", str(label)).strip("_")[:40] or "page"
+    try:
+        print(f"🧪 [{label}] Page URL: {page.url}")
+    except Exception:
+        pass
+    try:
+        snippet = page.locator("body").inner_text(timeout=5000)[:300]
+        print(f"🧪 [{label}] Body snippet: {snippet!r}")
+    except Exception:
+        pass
+    try:
+        page.screenshot(path=f"/tmp/yara_diag_{slug}.png", timeout=10000)
+        print(f"🧪 [{label}] Screenshot saved: /tmp/yara_diag_{slug}.png")
+    except Exception:
+        pass
+
+
+def attach_yara_diagnostics(page):
+    """Logs main-frame navigations (capped) and failed requests so reload loops are visible in the log."""
+    nav = {"n": 0}
+    failed = {"n": 0}
+
+    def on_nav(frame):
+        try:
+            if frame == page.main_frame:
+                nav["n"] += 1
+                if nav["n"] <= 25:
+                    print(f"🧭 YARA navigated #{nav['n']} -> {frame.url}")
+        except Exception:
+            pass
+
+    def on_request_failed(req):
+        try:
+            failed["n"] += 1
+            if failed["n"] <= 15:
+                print(f"🚫 YARA request failed: {req.method} {req.url} ({req.failure})")
+        except Exception:
+            pass
+
+    page.on("framenavigated", on_nav)
+    page.on("requestfailed", on_request_failed)
+
+
+def handle_dialog(dialog):
+    if re.search(r"delete|remove|trash", dialog.message, re.IGNORECASE):
+        dialog.dismiss()
+    else:
+        dialog.accept()
+
+
+def new_yara_page(context):
+    """Creates a fresh YARA tab (shares the logged-in cookies of the context)."""
+    page = context.new_page()
+    if BLOCK_SOCKETIO:
+        page.route("**/socket.io/**", lambda route: route.abort())
+    page.on("dialog", handle_dialog)
+    attach_yara_diagnostics(page)
+    return page
+
+
+def _settle(page):
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=20000)
+    except PWTimeout:
+        pass  # SPA may still be usable
+    page.wait_for_timeout(3000)
+
+
 def safe_goto(page, url, label="page", attempts=3, timeout=60000):
     """
-    Resilient navigation for the YARA SPA: wait only for 'commit' (response headers received),
-    then give the page a best-effort chance to reach DOMContentLoaded and render.
+    Resilient navigation for the YARA SPA. Retries on ANY navigation error (not just timeouts).
+    net::ERR_ABORTED means another navigation superseded ours (SPA redirect/reload); if we ended up
+    on the same host we treat the page as loaded and let the caller wait for its form.
     On final failure, dumps diagnostics (URL, body snippet, screenshot) before raising.
     """
+    last_err = None
+    target_host = urlparse(url).netloc
+
     for attempt in range(1, attempts + 1):
         try:
             page.goto(url, wait_until="commit", timeout=timeout)
-            try:
-                page.wait_for_load_state("domcontentloaded", timeout=20000)
-            except PWTimeout:
-                pass  # SPA may still be usable
-            page.wait_for_timeout(3000)
+            _settle(page)
             return
-        except PWTimeout:
-            print(f"⚠️ {label} load timed out (attempt {attempt}/{attempts}). Retrying in 5s...")
-            if attempt == attempts:
+        except Exception as e:
+            last_err = e
+            first_line = str(e).splitlines()[0] if str(e) else type(e).__name__
+            if "ERR_ABORTED" in first_line:
+                page.wait_for_timeout(3000)
                 try:
-                    page.screenshot(path="/tmp/yara_timeout.png")
-                    print(f"🧪 Page URL: {page.url}")
-                    print(f"🧪 Body snippet: {page.locator('body').inner_text(timeout=5000)[:300]!r}")
+                    if urlparse(page.url).netloc == target_host:
+                        print(f"ℹ️ {label}: navigation superseded (ERR_ABORTED) but page is on {target_host}; continuing.")
+                        _settle(page)
+                        return
                 except Exception:
                     pass
+            print(f"⚠️ {label} load failed (attempt {attempt}/{attempts}): {first_line}")
+            if attempt == attempts:
+                dump_diagnostics(page, f"goto-{label}")
                 raise
             time.sleep(5)
+
+    if last_err:
+        raise last_err
 
 
 def safe_reload(page, timeout=60000):
     """Reload tolerant of SPAs that never fire DOMContentLoaded in headless CI."""
     try:
         page.reload(wait_until="commit", timeout=timeout)
-    except PWTimeout:
-        print("⚠️ Reload timed out; continuing with current page state.")
+    except Exception as e:
+        print(f"⚠️ Reload problem ({str(e).splitlines()[0]}); continuing with current page state.")
     try:
         page.wait_for_load_state("domcontentloaded", timeout=15000)
     except PWTimeout:
@@ -112,19 +196,30 @@ def safe_reload(page, timeout=60000):
     page.wait_for_timeout(3000)
 
 
-def open_yara_tool(page, tool_url, tool_label):
-    """Navigates via the left sidebar inside the SPA to avoid full-page reload loops."""
-    if YARA_BASE_URL in page.url:
-        sidebar_link = page.locator(f"a:has-text('{tool_label}'), button:has-text('{tool_label}')").first
+def open_yara_tool(page, tool_url, tool_label, attempts=3):
+    """
+    Opens a YARA tool by direct URL and waits until its form (textarea) is actually usable.
+    Retries with a fresh load if the SPA is stuck re-navigating. If the login form shows up,
+    returns immediately so the caller can raise its session-expired error.
+    """
+    for attempt in range(1, attempts + 1):
+        safe_goto(page, tool_url, tool_label)
+
         try:
-            if sidebar_link.is_visible(timeout=3000):
-                sidebar_link.click()
-                page.wait_for_timeout(2000)
+            if page.locator("input[type='password']").is_visible():
                 return
         except Exception:
             pass
 
-    safe_goto(page, tool_url, tool_label)
+        try:
+            page.wait_for_selector("textarea", state="visible", timeout=25000)
+            page.wait_for_timeout(1000)
+            return
+        except PWTimeout:
+            print(f"⚠️ {tool_label}: form not ready (attempt {attempt}/{attempts}).")
+            dump_diagnostics(page, f"form-{tool_label}-{attempt}")
+
+    raise TimeoutError(f"{tool_label}: form never became ready after {attempts} attempts.")
 
 
 def normalize_basecamp_url(url):
@@ -771,7 +866,17 @@ def parse_basecamp_po_details(page, task):
         f"🌐 [Assigned Today] Opening Basecamp To-do for [{task['agent']}] ({task['brand']}) "
         f"| Task: {task['task_type']} | Assigned: {task['date_assigned']} | Due: {task['due_date'] or 'N/A'} -> {task['bc_url']}"
     )
+
+    if "/todos/" not in task["bc_url"]:
+        print(f"⚠️ Link is not a Basecamp to-do (e.g. a to-do list URL) for row {task['row_num']}. Skipping.")
+        return None
+
     page.goto(task["bc_url"], wait_until="domcontentloaded", timeout=60000)
+    # Comments/attachments load after DOMContentLoaded; give them a chance before reading the thread.
+    try:
+        page.wait_for_load_state("networkidle", timeout=10000)
+    except Exception:
+        pass
     human_pause(MIN_DELAY_SEC, MAX_DELAY_SEC)
 
     if "launchpad.37signals.com" in page.url or page.locator("input[type='password']").is_visible():
@@ -826,12 +931,8 @@ def login_yara_once(page):
         print("✅ YARA session verified!")
 
 
-def submit_yara_upc_tool(page, tool_url, tool_label, import_name, id_list, id_type="UPC", marketplace="US"):
-    """Submits UPC/EAN list to Listing Loader V2 or Add Product V2 with the right ID Type & Marketplace."""
-    print(
-        f"🚀 Submitting to {tool_label} | Import Name: '{import_name}' | "
-        f"Type: {id_type} | Market: {marketplace} | IDs: {len(id_list)}"
-    )
+def _fill_tool_form(page, tool_url, tool_label, import_name, id_list, id_type, marketplace):
+    """Shared form filler for all YARA tools (Import Name, optional dropdowns, IDs textarea, Submit)."""
     open_yara_tool(page, tool_url, tool_label)
     human_pause(1.0, 2.0)
 
@@ -839,11 +940,16 @@ def submit_yara_upc_tool(page, tool_url, tool_label, import_name, id_list, id_ty
         raise RuntimeError("🛑 YARA session expired mid-run—halting safely without re-login loop.")
 
     import_input = page.locator("input[placeholder*='Import' i], input[type='text']").first
+    import_input.wait_for(state="visible", timeout=20000)
     import_input.fill(import_name)
 
     selects = page.locator("select")
     if selects.count() > 0:
-        selects.nth(0).select_option(label=id_type)
+        try:
+            selects.nth(0).select_option(label=id_type)
+        except Exception:
+            if id_type != "ASIN":
+                raise
 
     if selects.count() > 1:
         mp_select = selects.nth(1)
@@ -862,6 +968,15 @@ def submit_yara_upc_tool(page, tool_url, tool_label, import_name, id_list, id_ty
     human_pause(2.0, 3.0)
 
 
+def submit_yara_upc_tool(page, tool_url, tool_label, import_name, id_list, id_type="UPC", marketplace="US"):
+    """Submits UPC/EAN list to Listing Loader V2 or Add Product V2 with the right ID Type & Marketplace."""
+    print(
+        f"🚀 Submitting to {tool_label} | Import Name: '{import_name}' | "
+        f"Type: {id_type} | Market: {marketplace} | IDs: {len(id_list)}"
+    )
+    _fill_tool_form(page, tool_url, tool_label, import_name, id_list, id_type, marketplace)
+
+
 def submit_yara_asin_tool(page, tool_url, tool_label, import_name, asin_list, marketplace="US"):
     """
     Submits a single combined ASIN batch to Get Dimensions, Amazon Page, or ASIN Checker lite V2.
@@ -872,37 +987,7 @@ def submit_yara_asin_tool(page, tool_url, tool_label, import_name, asin_list, ma
         f"🚀 Submitting to {tool_label} | Import Name: '{import_name}' | "
         f"Market: {marketplace} | ASINs: {len(asin_list)}"
     )
-    open_yara_tool(page, tool_url, tool_label)
-    human_pause(1.0, 2.0)
-
-    if page.locator("input[type='password']").is_visible():
-        raise RuntimeError("🛑 YARA session expired mid-run—halting safely without re-login loop.")
-
-    import_input = page.locator("input[placeholder*='Import' i], input[type='text']").first
-    import_input.fill(import_name)
-
-    selects = page.locator("select")
-    if selects.count() > 0:
-        try:
-            selects.nth(0).select_option(label="ASIN")
-        except Exception:
-            pass
-
-    if selects.count() > 1:
-        mp_select = selects.nth(1)
-        candidates = ("CA", "Canada") if marketplace == "CA" else ("US", "United States")
-        for candidate in candidates:
-            try:
-                mp_select.select_option(label=candidate)
-                break
-            except Exception:
-                continue
-
-    textarea = page.locator("textarea").first
-    textarea.fill("\n".join(asin_list))
-
-    page.locator("button:has-text('Submit'), button[type='submit']").first.click()
-    human_pause(2.0, 3.0)
+    _fill_tool_form(page, tool_url, tool_label, import_name, asin_list, "ASIN", marketplace)
 
 
 def find_yara_batch_row(page, import_name):
@@ -1113,19 +1198,8 @@ def run_po_yara_pipeline():
 
         context = browser.new_context(**context_kwargs)
         bc_page = context.new_page()
-        yara_page = context.new_page()
-
-        # Stop YARA's background Socket.io polling from stalling/looping in headless CI
-        yara_page.route("**/socket.io/**", lambda route: route.abort())
-
-        def handle_dialog(dialog):
-            if re.search(r"delete|remove|trash", dialog.message, re.IGNORECASE):
-                dialog.dismiss()
-            else:
-                dialog.accept()
-
         bc_page.on("dialog", handle_dialog)
-        yara_page.on("dialog", handle_dialog)
+        yara_page = new_yara_page(context)
 
         session_file_id = ensure_basecamp_session(
             context,
@@ -1242,9 +1316,18 @@ def run_po_yara_pipeline():
 
             except RuntimeError as auth_err:
                 print(str(auth_err))
+                dump_diagnostics(yara_page, f"runtime-{task['todo_id']}")
                 break
             except Exception as task_err:
-                print(f"⚠️ Error processing To-do {task['todo_id']} ({task['brand']}): {task_err}")
+                first_line = str(task_err).splitlines()[0] if str(task_err) else type(task_err).__name__
+                print(f"⚠️ Error processing To-do {task['todo_id']} ({task['brand']}): {first_line}")
+                dump_diagnostics(yara_page, f"task-{task['todo_id']}")
+                # Recover: a stuck/looping YARA tab must not poison the remaining tasks.
+                try:
+                    yara_page.close()
+                except Exception:
+                    pass
+                yara_page = new_yara_page(context)
                 continue
 
         try:
