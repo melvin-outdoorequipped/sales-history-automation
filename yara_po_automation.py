@@ -156,7 +156,7 @@ def handle_dialog(dialog):
 
 
 def new_yara_page(context):
-    """Creates a fresh YARA tab (shares the logged-in cookies of the context)."""
+    """Creates a fresh YARA tab inside the dedicated YARA context."""
     page = context.new_page()
     if BLOCK_SOCKETIO:
         page.route("**/socket.io/**", lambda route: route.abort())
@@ -169,16 +169,13 @@ def _settle(page):
     try:
         page.wait_for_load_state("domcontentloaded", timeout=20000)
     except PWTimeout:
-        pass  # SPA may still be usable
+        pass
     page.wait_for_timeout(3000)
 
 
 def safe_goto(page, url, label="page", attempts=3, timeout=60000):
     """
     Resilient navigation for the YARA SPA. Retries on ANY navigation error (not just timeouts).
-    net::ERR_ABORTED means another navigation superseded ours (SPA redirect/reload); if we ended up
-    on the same host we treat the page as loaded and let the caller wait for its form.
-    On final failure, dumps diagnostics (URL, body snippet, screenshot) before raising.
     """
     last_err = None
     target_host = urlparse(url).netloc
@@ -226,8 +223,7 @@ def safe_reload(page, timeout=60000):
 def open_yara_tool(page, tool_url, tool_label, attempts=3):
     """
     Opens a YARA tool by direct URL and waits until its form (textarea) is actually usable.
-    Retries with a fresh load if the SPA is stuck re-navigating. If the login form shows up,
-    returns immediately so the caller can raise its session-expired error.
+    Breaks any SPA reload loop by stopping the page and resetting to YARA_BASE_URL before retrying.
     """
     for attempt in range(1, attempts + 1):
         safe_goto(page, tool_url, tool_label)
@@ -245,6 +241,12 @@ def open_yara_tool(page, tool_url, tool_label, attempts=3):
         except PWTimeout:
             print(f"⚠️ {tool_label}: form not ready (attempt {attempt}/{attempts}).")
             dump_diagnostics(page, f"form-{tool_label}-{attempt}")
+            try:
+                page.evaluate("() => window.stop()")
+            except Exception:
+                pass
+            if attempt < attempts:
+                safe_goto(page, YARA_BASE_URL, "YARA Home Reset")
 
     raise TimeoutError(f"{tool_label}: form never became ready after {attempts} attempts.")
 
@@ -388,10 +390,10 @@ def extract_combined_asins_from_ll(ll_xlsx_path, existing_inventory_asins):
     """
     Reads the downloaded Listing Loader .xlsx file and returns ONE combined, deduplicated
     list of ASINs to run across Get Dimensions, Amazon Page, and ASIN Checker lite V2:
-      - 'UPC Match' tab: include all ASINs.
-      - 'Non UPC Match' tab: SKIP completely.
-      - 'Multiple Matches' tab: for each UPC, include ONLY the ASIN that exists in
-        Manage Inventory (existing_inventory_asins).
+    - 'UPC Match' tab: include all ASINs.
+    - 'Non UPC Match' tab: SKIP completely.
+    - 'Multiple Matches' tab: for each UPC, include ONLY the ASIN that exists in
+      Manage Inventory (existing_inventory_asins).
     """
     wb = openpyxl.load_workbook(ll_xlsx_path, data_only=True, read_only=True)
     combined_asins = []
@@ -763,12 +765,7 @@ def ensure_basecamp_session(context, page, gmail_service, drive_service, session
 
 def download_basecamp_dd_xlsx(page, body_text="", target_col="", po_number=""):
     """
-    Finds and downloads the target DD / order .xlsx attachment on a Basecamp To-do page:
-    1. Highest priority: an .xlsx attachment inside the exact Basecamp message/comment
-       matching the PO pattern (Column [X] + PO# [Y] / units / $amount).
-    2. Next priority: an .xlsx filename explicitly mentioned in the thread text.
-    3. Next priority: filenames containing 'DD', 'Demand Data', 'Test Order', or 'DFBA'.
-    4. Explicitly ignores 'Masterlist', 'LL Result', 'Listing Loader', and 'Listing Data'.
+    Finds and downloads the target DD / order .xlsx attachment on a Basecamp To-do page.
     """
     bad_keywords = ("masterlist", "ll result", "listing loader", "listing data")
 
@@ -804,7 +801,6 @@ def download_basecamp_dd_xlsx(page, body_text="", target_col="", po_number=""):
                 continue
         return None, None
 
-    # PRIORITY 1: Attachment inside the exact post/comment matching Column + PO# / units / $amount
     if target_col:
         col_re = re.compile(rf"\bColumn\s+{re.escape(target_col)}\b", re.IGNORECASE)
         po_pattern_re = re.compile(
@@ -827,7 +823,6 @@ def download_basecamp_dd_xlsx(page, body_text="", target_col="", po_number=""):
                 if dd_path:
                     return dd_path, fname
 
-    # PRIORITY 2 & 3: Fallback page-wide search
     mentioned_files = [
         m.strip().lower()
         for m in re.findall(r"([A-Za-z0-9][A-Za-z0-9 _()&#.,-]*\.xlsx)\b", body_text or "", flags=re.IGNORECASE)
@@ -899,7 +894,6 @@ def parse_basecamp_po_details(page, task):
         return None
 
     page.goto(task["bc_url"], wait_until="domcontentloaded", timeout=60000)
-    # Comments/attachments load after DOMContentLoaded; give them a chance before reading the thread.
     try:
         page.wait_for_load_state("networkidle", timeout=10000)
     except Exception:
@@ -938,17 +932,15 @@ def parse_basecamp_po_details(page, task):
 
 
 def login_yara_once(page):
-    """Logs into YARA if not already authenticated via saved session state."""
+    """Logs into YARA cleanly at the root login URL before navigating to any tool page."""
     email = os.environ.get("YARA_EMAIL", "").strip()
     password = os.environ.get("YARA_PASSWORD", "").strip()
     if not email or not password:
         raise ValueError("❌ YARA_EMAIL / YARA_PASSWORD secrets are missing!")
 
-    safe_goto(page, LL_TOOL_URL, "YARA")
+    safe_goto(page, YARA_BASE_URL, "YARA Login")
     print(f"🧪 YARA landed on: {page.url}")
 
-    # Wait until the SPA actually renders either the login form or the tool form.
-    # A blank body here means the app did not render (JS error / blocked API / bot protection).
     rendered = False
     for _ in range(3):
         try:
@@ -1014,7 +1006,6 @@ def _fill_tool_form(page, tool_url, tool_label, import_name, id_list, id_type, m
 
 
 def submit_yara_upc_tool(page, tool_url, tool_label, import_name, id_list, id_type="UPC", marketplace="US"):
-    """Submits UPC/EAN list to Listing Loader V2 or Add Product V2 with the right ID Type & Marketplace."""
     print(
         f"🚀 Submitting to {tool_label} | Import Name: '{import_name}' | "
         f"Type: {id_type} | Market: {marketplace} | IDs: {len(id_list)}"
@@ -1023,11 +1014,6 @@ def submit_yara_upc_tool(page, tool_url, tool_label, import_name, id_list, id_ty
 
 
 def submit_yara_asin_tool(page, tool_url, tool_label, import_name, asin_list, marketplace="US"):
-    """
-    Submits a single combined ASIN batch to Get Dimensions, Amazon Page, or ASIN Checker lite V2.
-    - Amazon Page has no dropdowns (only Import Name + Product IDs textarea).
-    - Get Dimensions & ASIN Checker lite V2 have Product ID Type (ASIN) + Marketplace (US/CA) dropdowns.
-    """
     print(
         f"🚀 Submitting to {tool_label} | Import Name: '{import_name}' | "
         f"Market: {marketplace} | ASINs: {len(asin_list)}"
@@ -1036,7 +1022,6 @@ def submit_yara_asin_tool(page, tool_url, tool_label, import_name, asin_list, ma
 
 
 def find_yara_batch_row(page, import_name):
-    """Finds the newest download row/card matching import_name across <tr>, [role='row'], or <div> cards."""
     row_pattern = re.compile(re.escape(import_name), re.IGNORECASE)
     status_pattern = re.compile(r"(Completed|Processing|Pending|Queued|Failed|Error)", re.IGNORECASE)
 
@@ -1057,10 +1042,6 @@ def find_yara_batch_row(page, import_name):
 
 
 def try_download_from_yara_row(page, row):
-    """
-    Safely inspects all clickable controls and bare <svg> icons inside a completed YARA row,
-    skipping delete/refresh/eye icons, and clicks candidates until one triggers a download.
-    """
     loc = row.locator("a, button, [role='button'], svg, [onclick], .cursor-pointer")
     n = loc.count()
     candidates = []
@@ -1108,7 +1089,6 @@ def try_download_from_yara_row(page, row):
 
 
 def wait_and_download_yara_batch(page, import_name):
-    """Polls YARA Downloads page every 6 seconds until the batch matching import_name completes."""
     safe_goto(page, DOWNLOADS_URL, "YARA Downloads")
     try:
         page.wait_for_load_state("networkidle", timeout=10000)
@@ -1164,10 +1144,6 @@ def execute_resumable(request, max_attempts=6):
 
 
 def upload_labeled_file_to_drive(drive_service, local_path, folder_id, base_prefix, orig_filename):
-    """
-    Trashes any previous outdated file for the same '{Agent} - {PO} - {Brand}' in folder_id,
-    then uploads the fresh file cleanly so agents always get the latest version.
-    """
     labeled_name = f"{base_prefix}_{orig_filename}"
     safe_prefix = base_prefix.replace("'", "\\'")
 
@@ -1225,30 +1201,38 @@ def run_po_yara_pipeline():
     if not tasks:
         return
 
-    # Load latest Manage Inventory ASINs once per run (for resolving Multiple Matches)
     existing_inventory_asins = load_latest_all_listing_asins(drive_service)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        context_kwargs = {
+        user_agent = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+
+        # Basecamp context (uses saved cookies from Drive)
+        bc_kwargs = {
             "accept_downloads": True,
             "viewport": {"width": 1440, "height": 900},
-            "user_agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
+            "user_agent": user_agent,
         }
         if saved_storage_state:
-            context_kwargs["storage_state"] = saved_storage_state
+            bc_kwargs["storage_state"] = saved_storage_state
 
-        context = browser.new_context(**context_kwargs)
-        # ONE tab for both Basecamp and YARA (same as the last known-good version).
-        # A second background tab can leave the YARA SPA un-rendered in headless Chromium.
-        bc_page = new_yara_page(context)
-        yara_page = bc_page
+        bc_context = browser.new_context(**bc_kwargs)
+        bc_page = bc_context.new_page()
+        bc_page.on("dialog", handle_dialog)
+
+        # Separate, clean YARA context (prevents stale YARA cookies/localStorage from causing reload loops)
+        yara_context = browser.new_context(
+            accept_downloads=True,
+            viewport={"width": 1440, "height": 900},
+            user_agent=user_agent,
+        )
+        yara_page = new_yara_page(yara_context)
 
         session_file_id = ensure_basecamp_session(
-            context,
+            bc_context,
             bc_page,
             gmail_service,
             drive_service,
@@ -1322,7 +1306,6 @@ def run_po_yara_pipeline():
                 upload_labeled_file_to_drive(drive_service, ap_path, ADD_PRODUCT_FOLDER_ID, base_label, ap_orig_name)
 
                 # 4. Extract ONE combined ASIN batch from the Listing Loader file
-                #    ('UPC Match' + inventory-matched 'Multiple Matches'; skips 'Non UPC Match')
                 combined_asins = extract_combined_asins_from_ll(ll_path, existing_inventory_asins)
                 if combined_asins:
                     gd_import_name = f"GD-{po_info['po_number']}"[:20]
@@ -1368,15 +1351,15 @@ def run_po_yara_pipeline():
                 first_line = str(task_err).splitlines()[0] if str(task_err) else type(task_err).__name__
                 print(f"⚠️ Error processing To-do {task['todo_id']} ({task['brand']}): {first_line}")
                 dump_diagnostics(yara_page, f"task-{task['todo_id']}")
-                # Recover: reset the shared tab so a stuck page can't poison the remaining tasks.
                 try:
                     yara_page.goto("about:blank", timeout=15000)
                 except Exception:
                     pass
                 continue
 
+        # Save only Basecamp cookies so YARA always starts clean
         try:
-            latest_state = context.storage_state()
+            latest_state = bc_context.storage_state()
             save_drive_json(drive_service, session_file_id, SESSION_FILE_NAME, latest_state)
         except Exception:
             pass
