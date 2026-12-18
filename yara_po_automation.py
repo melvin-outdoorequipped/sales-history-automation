@@ -117,8 +117,35 @@ def attach_yara_diagnostics(page):
         except Exception:
             pass
 
+    counters = {"console": 0, "http": 0}
+
+    def on_console(msg):
+        try:
+            if msg.type in ("error", "warning") and counters["console"] < 20:
+                counters["console"] += 1
+                print(f"🖥️ YARA console {msg.type}: {msg.text[:300]}")
+        except Exception:
+            pass
+
+    def on_page_error(err):
+        try:
+            print(f"💥 YARA page JS error: {str(err)[:300]}")
+        except Exception:
+            pass
+
+    def on_response(resp):
+        try:
+            if resp.status >= 400 and counters["http"] < 20:
+                counters["http"] += 1
+                print(f"🚧 YARA HTTP {resp.status}: {resp.request.method} {resp.url}")
+        except Exception:
+            pass
+
     page.on("framenavigated", on_nav)
     page.on("requestfailed", on_request_failed)
+    page.on("console", on_console)
+    page.on("pageerror", on_page_error)
+    page.on("response", on_response)
 
 
 def handle_dialog(dialog):
@@ -158,7 +185,7 @@ def safe_goto(page, url, label="page", attempts=3, timeout=60000):
 
     for attempt in range(1, attempts + 1):
         try:
-            page.goto(url, wait_until="commit", timeout=timeout)
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout)
             _settle(page)
             return
         except Exception as e:
@@ -186,7 +213,7 @@ def safe_goto(page, url, label="page", attempts=3, timeout=60000):
 def safe_reload(page, timeout=60000):
     """Reload tolerant of SPAs that never fire DOMContentLoaded in headless CI."""
     try:
-        page.reload(wait_until="commit", timeout=timeout)
+        page.reload(wait_until="domcontentloaded", timeout=timeout)
     except Exception as e:
         print(f"⚠️ Reload problem ({str(e).splitlines()[0]}); continuing with current page state.")
     try:
@@ -919,6 +946,24 @@ def login_yara_once(page):
 
     safe_goto(page, LL_TOOL_URL, "YARA")
     print(f"🧪 YARA landed on: {page.url}")
+
+    # Wait until the SPA actually renders either the login form or the tool form.
+    # A blank body here means the app did not render (JS error / blocked API / bot protection).
+    rendered = False
+    for _ in range(3):
+        try:
+            page.wait_for_selector("input[type='password'], textarea", state="visible", timeout=20000)
+            rendered = True
+            break
+        except PWTimeout:
+            print("⚠️ YARA rendered neither a login form nor a tool form; reloading...")
+            dump_diagnostics(page, "yara-initial-render")
+            safe_reload(page)
+    if not rendered:
+        raise RuntimeError(
+            "🛑 YARA never rendered (blank page). Check the 'YARA console/JS error/HTTP' log lines "
+            "and the yara-diagnostics screenshot."
+        )
     human_pause(1.0, 2.0)
 
     if page.locator("input[type='password']").is_visible():
@@ -1197,9 +1242,10 @@ def run_po_yara_pipeline():
             context_kwargs["storage_state"] = saved_storage_state
 
         context = browser.new_context(**context_kwargs)
-        bc_page = context.new_page()
-        bc_page.on("dialog", handle_dialog)
-        yara_page = new_yara_page(context)
+        # ONE tab for both Basecamp and YARA (same as the last known-good version).
+        # A second background tab can leave the YARA SPA un-rendered in headless Chromium.
+        bc_page = new_yara_page(context)
+        yara_page = bc_page
 
         session_file_id = ensure_basecamp_session(
             context,
@@ -1322,12 +1368,11 @@ def run_po_yara_pipeline():
                 first_line = str(task_err).splitlines()[0] if str(task_err) else type(task_err).__name__
                 print(f"⚠️ Error processing To-do {task['todo_id']} ({task['brand']}): {first_line}")
                 dump_diagnostics(yara_page, f"task-{task['todo_id']}")
-                # Recover: a stuck/looping YARA tab must not poison the remaining tasks.
+                # Recover: reset the shared tab so a stuck page can't poison the remaining tasks.
                 try:
-                    yara_page.close()
+                    yara_page.goto("about:blank", timeout=15000)
                 except Exception:
                     pass
-                yara_page = new_yara_page(context)
                 continue
 
         try:
