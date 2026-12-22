@@ -130,13 +130,14 @@ def scrape_dashboard_summary(page, scraped_at):
 
 
 def try_set_max_page_size(page):
-    """Switches the '25 per page' dropdown to the largest available option (e.g. 100) to speed up pagination."""
+    """Switches the page-size dropdown (standard <select> or <kat-dropdown>) to the largest option."""
+    # 1. Standard HTML <select>
     try:
         selects = page.locator("select")
         for i in range(selects.count()):
             sel = selects.nth(i)
             txt = sel.inner_text().lower()
-            if "per page" in txt or "25" in txt:
+            if "per page" in txt or "25" in txt or "50" in txt or "100" in txt:
                 options = sel.locator("option").all_inner_texts()
                 numeric = []
                 for opt in options:
@@ -147,8 +148,24 @@ def try_set_max_page_size(page):
                     numeric.sort(reverse=True)
                     best_label = numeric[0][1]
                     sel.select_option(label=best_label)
-                    page.wait_for_timeout(2500)
+                    page.wait_for_timeout(3000)
                     print(f"   ↕️ Set page size to: {best_label}")
+                    return
+    except Exception:
+        pass
+
+    # 2. Amazon <kat-dropdown> / custom button dropdown showing '10 per page' or '25 per page'
+    try:
+        dd = page.locator("text=/\\b(10|25)\\s+per\\s+page\\b/i").first
+        if dd.count() > 0 and dd.is_visible(timeout=2000):
+            dd.click()
+            page.wait_for_timeout(1000)
+            for size in ("100 per page", "50 per page", "25 per page"):
+                opt = page.locator(f"text=/{size}/i").last
+                if opt.count() > 0 and opt.is_visible(timeout=1000):
+                    opt.click()
+                    page.wait_for_timeout(3000)
+                    print(f"   ↕️ Set page size to: {size}")
                     return
     except Exception:
         pass
@@ -158,7 +175,6 @@ def extract_table_rows_on_current_page(page, category_name, scraped_at):
     """Extracts structured rows from Amazon's Policy Compliance table on the currently visible page."""
     rows_out = []
 
-    # Primary: standard HTML <table> rows or role="row"
     row_loc = page.locator("table tbody tr")
     if row_loc.count() == 0:
         row_loc = page.locator("[role='row']")
@@ -185,7 +201,6 @@ def extract_table_rows_on_current_page(page, category_name, scraped_at):
             ahr_impact = " ".join(texts[5].split()) if len(texts) > 5 else ""
             next_steps = " ".join(texts[6].split()) if len(texts) > 6 else ""
 
-            # Parse Title, ASIN, and SKU out of 'What was impacted?'
             asin_m = re.search(r"\bASIN\s*[:#]?\s*([A-Z0-9]{10})\b", impacted_raw, re.IGNORECASE)
             sku_m = re.search(r"\bSKU\s*[:#]?\s*([^\s\n]+)", impacted_raw, re.IGNORECASE)
             asin = asin_m.group(1).upper() if asin_m else ""
@@ -216,19 +231,24 @@ def extract_table_rows_on_current_page(page, category_name, scraped_at):
     return rows_out
 
 
-def click_next_page(page):
-    """Clicks Amazon's pagination Next ('>') button if enabled. Returns True if it advanced."""
+def click_next_page(page, current_page_num):
+    """
+    Advances Amazon Seller Central pagination using 2 fallbacks:
+      1. Next button/link/kat-pagination-next
+      2. Explicit next page number (e.g. clicking '2' when on page 1)
+    """
     selectors = [
         "button[aria-label*='Next' i]",
         "a[aria-label*='Next' i]",
-        "li.kat-pagination-next:not(.disabled) button",
+        "kat-pagination [part='next']",
+        "li.kat-pagination-next button",
         "button.pagination-next",
         "[data-testid*='next' i]",
     ]
     for sel in selectors:
         btn = page.locator(sel).last
         try:
-            if btn.count() > 0 and btn.is_visible(timeout=2000):
+            if btn.count() > 0 and btn.is_visible(timeout=1500):
                 disabled = btn.get_attribute("disabled")
                 aria_dis = (btn.get_attribute("aria-disabled") or "").lower()
                 cls = (btn.get_attribute("class") or "").lower()
@@ -239,6 +259,25 @@ def click_next_page(page):
                 return True
         except Exception:
             continue
+
+    next_num = str(current_page_num + 1)
+    try:
+        num_btn = page.locator(
+            f"kat-pagination a:text-is('{next_num}'), "
+            f"kat-pagination button:text-is('{next_num}'), "
+            f"nav button:text-is('{next_num}'), "
+            f"ul[class*='pagination' i] a:text-is('{next_num}'), "
+            f"ul[class*='pagination' i] button:text-is('{next_num}'), "
+            f"div[class*='pagination' i] span:text-is('{next_num}'), "
+            f"div[class*='pagination' i] button:text-is('{next_num}')"
+        ).last
+        if num_btn.count() > 0 and num_btn.is_visible(timeout=1500):
+            num_btn.click()
+            page.wait_for_timeout(3000)
+            return True
+    except Exception:
+        pass
+
     return False
 
 
@@ -264,7 +303,7 @@ def scrape_category(page, category_name, url, scraped_at):
         page_rows = extract_table_rows_on_current_page(page, category_name, scraped_at)
         new_count = 0
         for r in page_rows:
-            sig = (r[0], r[1], r[2], r[4], r[5], r[6], r[7])  # dedupe guard
+            sig = (r[0], r[1], r[2], r[4], r[5], r[6], r[7])
             if sig not in seen_signatures:
                 seen_signatures.add(sig)
                 all_rows.append(r)
@@ -275,7 +314,7 @@ def scrape_category(page, category_name, url, scraped_at):
         if new_count == 0 and page_num > 1:
             break
 
-        if not click_next_page(page):
+        if not click_next_page(page, page_num):
             break
 
     return all_rows
@@ -367,7 +406,6 @@ def main():
             cat_rows = scrape_category(page, cat_name, url, scraped_at)
             all_issue_rows.extend(cat_rows)
 
-        # Save refreshed cookies back to Drive
         try:
             updated_state = context.storage_state()
             save_drive_file(
