@@ -879,10 +879,32 @@ def download_basecamp_dd_xlsx(page, body_text="", target_col="", po_number=""):
     return None, None
 
 
+def extract_po_col_map(body_text):
+    """
+    Pairs every 'PO: <PO#> ... Column: <COL>' block in the Basecamp thread.
+    Returns:
+      po_to_col: {'FJUST1221': 'HK', 'FJUSTCP1221': 'HN', ...}
+      col_to_po: {'HK': 'FJUST1221', 'HN': 'FJUSTCP1221', ...}
+    """
+    po_to_col = {}
+    col_to_po = {}
+    pattern = re.compile(
+        r"\bPO\s*#?:?\s*([A-Z0-9_-]{5,})\b[\s\S]{0,60}?\bColumn\s*:?\s*([A-Z]{1,3})\b",
+        re.IGNORECASE,
+    )
+    for m in pattern.finditer(body_text):
+        po = m.group(1).upper()
+        col = m.group(2).upper()
+        po_to_col[po] = col
+        col_to_po[col] = po
+    return po_to_col, col_to_po
+
+
 def parse_basecamp_po_details(page, task):
     """
     Opens Basecamp To-do URL using the existing authenticated session,
-    extracts Column Letter, PO #, and downloads the DD .xlsx file.
+    extracts the exact matched Column Letter + PO #, and downloads the DD .xlsx file.
+    Handles multi-PO threads where separate BC to-dos are cross-referenced.
     """
     print(
         f"🌐 [Assigned Today] Opening Basecamp To-do for [{task['agent']}] ({task['brand']}) "
@@ -904,18 +926,36 @@ def parse_basecamp_po_details(page, task):
         raise RuntimeError("🛑 Session expired or redirected to Basecamp login—stopping safely without retrying.")
 
     body_text = page.locator("body").inner_text()
+    po_to_col, col_to_po = extract_po_col_map(body_text)
 
-    col_matches = re.findall(r"\bColumn\s+([A-Z]{1,3})\b", body_text, flags=re.IGNORECASE)
-    if not col_matches and task["remarks"]:
-        col_matches = re.findall(r"\bColumn\s+([A-Z]{1,3})\b", task["remarks"], flags=re.IGNORECASE)
-    if not col_matches:
-        print(f"⚠️ No target column found in Basecamp thread for {task['todo_id']}. Skipping.")
-        return None
+    # 1. Check if the Tracker sheet row (Remarks / Task) explicitly names a PO#
+    tracker_text = f"{task.get('remarks', '')} {task.get('task_type', '')}"
+    tracker_po_matches = re.findall(r"\b([A-Z]{2,}[A-Z0-9_-]*\d{3,})\b", tracker_text, flags=re.IGNORECASE)
+    tracker_po = next((p.upper() for p in tracker_po_matches if p.upper() in po_to_col), None)
 
-    target_col = col_matches[-1].upper()
+    target_col = None
+    po_number = None
 
-    po_matches = re.findall(r"\bPO\s*#?:?\s*([A-Z0-9_-]{5,})\b", body_text, flags=re.IGNORECASE)
-    po_number = po_matches[-1].upper() if po_matches else f"TODO-{task['todo_id']}"
+    if tracker_po:
+        po_number = tracker_po
+        target_col = po_to_col[tracker_po]
+    else:
+        # 2. Otherwise take the latest "column <X>" mentioned (e.g. Razel's assignment comment)
+        col_matches = re.findall(r"\bColumn\s*:?\s*([A-Z]{1,3})\b", body_text, flags=re.IGNORECASE)
+        if not col_matches and task["remarks"]:
+            col_matches = re.findall(r"\bColumn\s*:?\s*([A-Z]{1,3})\b", task["remarks"], flags=re.IGNORECASE)
+        if not col_matches:
+            print(f"⚠️ No target column found in Basecamp thread for {task['todo_id']}. Skipping.")
+            return None
+
+        target_col = col_matches[-1].upper()
+
+        # 3. Look up the exact PO paired with that column (fallback to last PO# or TODO id)
+        if target_col in col_to_po:
+            po_number = col_to_po[target_col]
+        else:
+            po_matches = re.findall(r"\bPO\s*#?:?\s*([A-Z0-9_-]{5,})\b", body_text, flags=re.IGNORECASE)
+            po_number = po_matches[-1].upper() if po_matches else f"TODO-{task['todo_id']}"
 
     dd_path, dd_filename = download_basecamp_dd_xlsx(page, body_text, target_col, po_number)
     if not dd_path:
