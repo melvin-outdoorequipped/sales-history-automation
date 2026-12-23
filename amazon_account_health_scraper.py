@@ -213,97 +213,67 @@ def get_table_header_map(page):
     return header_map
 
 
+DATE_LINE = re.compile(r"^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2}, \d{4}$")
+
+
+def parse_issue_text(text):
+    """Turns the visible page text into one record per violation, anchored on the date line."""
+    lines = [clean_sc_text(x) for x in re.split(r"[\n\t]+", text)]
+    lines = [x for x in lines if x and not re.match(r"^(view|review) details", x, re.IGNORECASE)]
+
+    # A violation date has a reason above it and an ASIN or title below it
+    dates = [i for i, x in enumerate(lines) if i > 0 and DATE_LINE.match(x)]
+    records = []
+    for n, d in enumerate(dates):
+        end = dates[n + 1] - 1 if n + 1 < len(dates) else len(lines)
+        body = lines[d + 1:end]
+
+        # Cut off the pager and footer after the last row
+        for k, x in enumerate(body):
+            if re.search(r"\bper page\b", x, re.IGNORECASE):
+                body = body[:k]
+                break
+
+        asin = sku = ""
+        asin_at = next((k for k, x in enumerate(body) if re.match(r"^ASIN\b", x)), None)
+        if asin_at is None:
+            # Rows without an ASIN: keep the first line as the title
+            title, rest = " ".join(body[:1]), body[1:]
+        else:
+            title = " ".join(body[:asin_at])
+            m = re.search(r"\b[A-Z0-9]{10}\b", body[asin_at])
+            asin = m.group(0) if m else ""
+            rest = body[asin_at + 1:]
+            if rest and rest[0].startswith("SKU"):
+                sku = re.sub(r"^SKU\s*[:#]?\s*", "", rest[0])
+                rest = rest[1:]
+
+        rest = [x for x in rest if not re.match(r"^(view listing|\d{1,3}|\.\.\.|…|<|>)$", x, re.IGNORECASE)]
+        rest += [""] * (3 - len(rest))
+        records.append([lines[d - 1], lines[d], title, asin, sku,
+                        rest[0], rest[1], rest[2], " ".join(rest[3:])])
+    return records
+
+
 def get_first_row_signature(page):
-    """Returns a quick fingerprint of the first visible data row to verify page turns."""
-    row_loc = page.locator("table tbody tr")
-    if row_loc.count() == 0:
-        row_loc = page.locator("[role='row']")
-    if row_loc.count() == 0:
-        return ""
-    return clean_sc_text(row_loc.first.inner_text())[:180]
+    """Fingerprint of the first real violation, used to confirm the page actually turned."""
+    records = parse_issue_text(page.locator("body").inner_text())
+    return "|".join(records[0]) if records else ""
 
 
 def extract_table_rows_on_current_page(page, category_name, scraped_at, header_map):
-    """Extracts clean, header-mapped rows from Amazon's Policy Compliance table."""
-    rows_out = []
+    records = []
+    for _ in range(20):  # wait up to 20s for the rows to load
+        text = page.locator("body").inner_text()
+        records = parse_issue_text(text)
+        if records:
+            break
+        page.wait_for_timeout(1000)
 
-    row_loc = page.locator("table tbody tr")
-    if row_loc.count() == 0:
-        row_loc = page.locator("[role='row']")
+    if not records:
+        print(f"   ⚠️ No rows parsed for {category_name}. Page text sample:\n{text[:3000]}")
 
-    count = row_loc.count()
-    for i in range(count):
-        tr = row_loc.nth(i)
-        try:
-            cells = tr.locator("td, [role='cell']")
-            cell_count = cells.count()
-            if cell_count < 4:
-                continue
-
-            raw_texts = [cells.nth(j).inner_text().strip() for j in range(cell_count)]
-            joined = clean_sc_text(" ".join(raw_texts))
-            if not joined or "Zero policy violation warnings" in joined:
-                continue
-
-            def cell(key):
-                idx = header_map.get(key)
-                if idx is None or idx >= len(raw_texts):
-                    return ""
-                return raw_texts[idx]
-
-            # 1. Reason (drop 'View details' / 'Review details')
-            reason_lines = [
-                clean_sc_text(ln) for ln in cell("reason").splitlines()
-                if clean_sc_text(ln) and not re.match(r"^(view|review)\s+details", clean_sc_text(ln), re.IGNORECASE)
-            ]
-            reason = reason_lines[0] if reason_lines else ""
-
-            # 2. Date
-            date_val = clean_sc_text(cell("date"))
-
-            # 3. Title, ASIN, SKU from 'What was impacted?'
-            impacted_raw = cell("impacted")
-            asin_m = re.search(r"\bASIN\s*[:#]?\s*([A-Z0-9]{10})\b", impacted_raw, re.IGNORECASE)
-            sku_m = re.search(r"\bSKU\s*[:#]?\s*([^\s\n]+)", impacted_raw, re.IGNORECASE)
-            asin = asin_m.group(1).upper() if asin_m else ""
-            sku = sku_m.group(1).strip() if sku_m else ""
-
-            title_lines = [
-                clean_sc_text(ln) for ln in impacted_raw.splitlines()
-                if clean_sc_text(ln) and not re.match(r"^(ASIN|SKU)\b", clean_sc_text(ln), re.IGNORECASE)
-            ]
-            title = " ".join(title_lines)
-
-            # 4. At Risk Sales, Action Taken, AHR Impact
-            at_risk = clean_sc_text(cell("at_risk"))
-            action_taken = clean_sc_text(cell("action_taken"))
-            ahr_impact = clean_sc_text(cell("ahr_impact"))
-
-            # 5. Next Steps Status (drop 'View listing' / 'Submit' button labels)
-            next_lines = [
-                clean_sc_text(ln) for ln in cell("next_steps").splitlines()
-                if clean_sc_text(ln)
-                and not re.match(r"^(view\s+listing|submit(\s+appeal)?)$", clean_sc_text(ln), re.IGNORECASE)
-            ]
-            next_steps = " ".join(next_lines)
-
-            rows_out.append([
-                category_name,
-                reason,
-                date_val,
-                title,
-                asin,
-                sku,
-                at_risk,
-                action_taken,
-                ahr_impact,
-                next_steps,
-                scraped_at,
-            ])
-        except Exception:
-            continue
-
-    return rows_out
+    return [[category_name, *r, scraped_at] for r in records]
 
 
 def click_next_page_and_wait(page, current_page_num, prev_first_sig):
