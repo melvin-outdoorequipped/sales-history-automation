@@ -1,6 +1,7 @@
 import os
 import io
 import csv
+import gzip
 import math
 import time
 import base64
@@ -52,12 +53,19 @@ def upload_csv_to_drive(drive_service, local_path, filename, folder_id):
 
 
 def restore_session_file():
-    """Restores seller_central_state.json from SELLER_CENTRAL_STATE_B64 if running in GitHub Actions."""
+    """Restores seller_central_state.json from SELLER_CENTRAL_STATE_B64 (supports gzipped or plain base64)."""
     state_b64 = os.environ.get("SELLER_CENTRAL_STATE_B64", "").strip()
-    if state_b64:
-        with open(SESSION_FILE, "wb") as f:
-            f.write(base64.b64decode(state_b64))
-        print("🍪 Restored Seller Central session from GitHub Secret.")
+    if not state_b64:
+        return
+
+    raw = base64.b64decode(state_b64)
+    # Gzipped payloads always start with \x1f\x8b
+    if raw.startswith(b"\x1f\x8b"):
+        raw = gzip.decompress(raw)
+
+    with open(SESSION_FILE, "wb") as f:
+        f.write(raw)
+    print(f"🍪 Restored Seller Central session ({len(raw)} bytes).")
 
 
 def get_page_content_signature(page):
