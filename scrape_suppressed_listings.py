@@ -105,36 +105,6 @@ def wait_for_page_ready(page, page_num, max_wait_ms=20000):
     return last_count
 
 
-def scroll_to_bottom(page, page_num):
-    """Scrolls down incrementally to force lazy-loaded rows to render."""
-    print(f"📍 Page {page_num}: Scrolling to bottom...")
-    no_progress = 0
-    last_count = 0
-    last_scroll_y = 0
-
-    for _ in range(30):
-        metrics = page.evaluate("""() => {
-            window.scrollBy(0, 5000);
-            const rows = document.querySelectorAll('div[class*="JanusTable-module__tableContentRow"]').length;
-            const remaining = document.documentElement.scrollHeight - window.scrollY - window.innerHeight;
-            return { y: window.scrollY, rows, remaining };
-        }""")
-        scroll_moved = abs(metrics["y"] - last_scroll_y) > 100
-        items_loaded = metrics["rows"] > last_count
-
-        if not scroll_moved and not items_loaded:
-            no_progress += 1
-        else:
-            no_progress = 0
-            last_scroll_y = metrics["y"]
-            last_count = metrics["rows"]
-
-        if no_progress >= 3 or metrics["remaining"] < 100:
-            print(f"✅ Bottom reached with {metrics['rows']} rows")
-            return
-        page.wait_for_timeout(400)
-
-
 def scrape_current_page(page, page_num, scrape_date, seen_keys, all_data):
     """Extracts ASIN, SKU, Status, Status_Change_Date, FNSKU, and Product_name."""
     rows_data = page.evaluate("""() => {
@@ -185,8 +155,48 @@ def scrape_current_page(page, page_num, scrape_date, seen_keys, all_data):
                 all_data.append({"Date": scrape_date, **item})
                 new_count += 1
 
-    print(f"✅ Page {page_num}: +{new_count} NEW items (Total: {len(all_data)})")
+    if new_count > 0:
+        print(f"   ➕ Page {page_num}: +{new_count} NEW items (Total: {len(all_data)})")
     return new_count
+
+
+def scroll_and_scrape_page(page, page_num, scrape_date, seen_keys, all_data):
+    """Scrolls down incrementally, scraping visible rows at every step so lazy-loaded rows aren't skipped."""
+    print(f"📍 Page {page_num}: Scrolling and scraping...")
+    page.evaluate("() => window.scrollTo(0, 0)")
+    page.wait_for_timeout(400)
+
+    total_new = 0
+    no_progress = 0
+    last_scroll_y = -1
+
+    for _ in range(60):
+        # Scrape whatever rows are currently rendered in the DOM
+        new_count = scrape_current_page(page, page_num, scrape_date, seen_keys, all_data)
+        total_new += new_count
+
+        metrics = page.evaluate("""() => {
+            window.scrollBy(0, 800);
+            const remaining = document.documentElement.scrollHeight - window.scrollY - window.innerHeight;
+            return { y: window.scrollY, remaining };
+        }""")
+
+        if abs(metrics["y"] - last_scroll_y) < 10 and new_count == 0:
+            no_progress += 1
+        else:
+            no_progress = 0
+            last_scroll_y = metrics["y"]
+
+        if no_progress >= 4 or metrics["remaining"] < 50:
+            # One final scrape at the very bottom
+            total_new += scrape_current_page(page, page_num, scrape_date, seen_keys, all_data)
+            print(f"✅ Page {page_num} complete: +{total_new} NEW items (Grand Total: {len(all_data)})")
+            return total_new
+
+        page.wait_for_timeout(300)
+
+    print(f"✅ Page {page_num} complete (max steps): +{total_new} NEW items (Grand Total: {len(all_data)})")
+    return total_new
 
 
 def get_total_pages(page):
@@ -237,7 +247,7 @@ def navigate_to_page(page, page_number):
         return False
 
     page.wait_for_timeout(2500)
-    wait_for_page_ready(page, page_number, max_wait_ms=10000)
+    wait_for_page_ready(page, page_number, max_wait_ms=20000)
 
     new_sig = get_page_content_signature(page)
     if new_sig != old_sig:
@@ -304,9 +314,7 @@ def run_scraper():
         while current_page <= max_pages:
             print(f"\n========== PAGE {current_page}/{max_pages} ==========")
             wait_for_page_ready(page, current_page)
-            scroll_to_bottom(page, current_page)
-            page.wait_for_timeout(500)
-            scrape_current_page(page, current_page, scrape_date, seen_keys, all_data)
+            scroll_and_scrape_page(page, current_page, scrape_date, seen_keys, all_data)
 
             page.evaluate("() => window.scrollTo(0, 0)")
             page.wait_for_timeout(500)
