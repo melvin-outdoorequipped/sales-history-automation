@@ -16,7 +16,7 @@ from googleapiclient.http import MediaIoBaseUpload
 # --- CONFIGURATION ---
 SELLER_CENTRAL_URL = os.environ.get(
     "SELLER_CENTRAL_URL",
-    "https://sellercentral.amazon.com/myinventory/inventory?fulfilledBy=all&page=1&pageSize=25&sort=date_created_desc&status=all"
+    "https://sellercentral.amazon.com/myinventory/inventory/views/fix-issues?fulfilledBy=all&page=1&pageSize=10&sort=date_created_desc&status=search_suppressed&ngs_redirect=false"
 )
 GDRIVE_FOLDER_ID = "1aEF8SZNJTNRGfLbzdftm9VdcNGY6cH_e"
 SESSION_FILE = "seller_central_state.json"
