@@ -81,7 +81,7 @@ def get_page_content_signature(page):
     }""")
 
 
-def wait_for_page_ready(page, page_num, max_wait_ms=10000):
+def wait_for_page_ready(page, page_num, max_wait_ms=20000):
     """Waits until JanusTable rows appear and stabilize."""
     print(f"⏳ Page {page_num}: Waiting for rows to load...")
     start = time.time()
