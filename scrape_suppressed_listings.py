@@ -8,6 +8,7 @@ import base64
 import pickle
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 from playwright.sync_api import sync_playwright
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
@@ -68,20 +69,15 @@ def restore_session_file():
     print(f"🍪 Restored Seller Central session ({len(raw)} bytes).")
 
 
-def get_page_content_signature(page):
-    """Snapshot of ASINs on the current page to detect when pagination loads new content."""
-    return page.evaluate("""() => {
-        const rows = document.querySelectorAll('div[class*="JanusTable-module__tableContentRow"]');
-        const items = Array.from(rows).map(row => {
-            const text = row.innerText || row.textContent || "";
-            const m = text.match(/ASIN\\s+([A-Z0-9]+)/);
-            return m ? m[1] : "";
-        }).filter(Boolean);
-        return items.sort().join("|");
-    }""")
+def build_page_url(base_url, page_number):
+    parsed = urlparse(base_url)
+    params = parse_qs(parsed.query)
+    params["page"] = [str(page_number)]
+    new_query = urlencode(params, doseq=True)
+    return urlunparse(parsed._replace(query=new_query))
 
 
-def wait_for_page_ready(page, page_num, max_wait_ms=20000):
+def wait_for_page_ready(page, page_num, max_wait_ms=25000):
     """Waits until JanusTable rows appear and stabilize."""
     print(f"⏳ Page {page_num}: Waiting for rows to load...")
     start = time.time()
@@ -116,7 +112,7 @@ def scrape_current_page(page, page_num, scrape_date, seen_keys, all_data):
             const fnskuMatch = rowText.match(/FNSKU\\s+([\\w\\-_.]+)/);
 
             const productLink = row.querySelector('a[href*="/dp/"]');
-            const product_name = productLink ? productLink.innerText.trim() : "";
+            const product_name = productLink ? productLink.innerText.replace(/\\s+/g, " ").trim() : "";
 
             let status = "";
             const statusLabel = row.querySelector('kat-label[emphasis]');
@@ -171,7 +167,6 @@ def scroll_and_scrape_page(page, page_num, scrape_date, seen_keys, all_data):
     last_scroll_y = -1
 
     for _ in range(60):
-        # Scrape whatever rows are currently rendered in the DOM
         new_count = scrape_current_page(page, page_num, scrape_date, seen_keys, all_data)
         total_new += new_count
 
@@ -188,7 +183,6 @@ def scroll_and_scrape_page(page, page_num, scrape_date, seen_keys, all_data):
             last_scroll_y = metrics["y"]
 
         if no_progress >= 4 or metrics["remaining"] < 50:
-            # One final scrape at the very bottom
             total_new += scrape_current_page(page, page_num, scrape_date, seen_keys, all_data)
             print(f"✅ Page {page_num} complete: +{total_new} NEW items (Grand Total: {len(all_data)})")
             return total_new
@@ -219,45 +213,13 @@ def get_total_pages(page):
 
 
 def navigate_to_page(page, page_number):
-    """Enters page_number in kat-input and clicks Go button, matching content.js logic."""
-    print(f"\n🔄 Navigating to page {page_number}...")
-    old_sig = get_page_content_signature(page)
-
-    found = page.evaluate("""(pageNum) => {
-        const pageInput = document.querySelector('kat-input.PageSelector-module__pageInput--O-aZA');
-        const goButton = document.querySelector('kat-button.PageSelector-module__goButton--WM6vl');
-        if (!pageInput || !goButton) return false;
-
-        pageInput.scrollIntoView({ behavior: "smooth" });
-        pageInput.setAttribute("value", String(pageNum));
-        const innerInput = pageInput.querySelector("input") || pageInput;
-        innerInput.value = String(pageNum);
-        innerInput.dispatchEvent(new Event("input", { bubbles: true }));
-        innerInput.dispatchEvent(new Event("change", { bubbles: true }));
-
-        if (goButton.hasAttribute("disabled") || goButton.getAttribute("disabled") === "true") {
-            goButton.removeAttribute("disabled");
-        }
-        setTimeout(() => goButton.click(), 300);
-        return true;
-    }""", page_number)
-
-    if not found:
-        print("❌ Page input or Go button not found.")
-        return False
-
-    page.wait_for_timeout(2500)
-    wait_for_page_ready(page, page_number, max_wait_ms=20000)
-
-    new_sig = get_page_content_signature(page)
-    if new_sig != old_sig:
-        print(f"✅ Page {page_number} content loaded!")
-        return True
-
-    print(f"⚠️ Content signature unchanged on page {page_number}, retrying scroll trigger...")
-    page.evaluate("() => { window.scrollTo(0, 0); window.scrollBy(0, 200); }")
+    """Navigates directly via URL (?page=N) instead of relying on the fragile kat-input Go button."""
+    target_url = build_page_url(SELLER_CENTRAL_URL, page_number)
+    print(f"\n🔄 Navigating to page {page_number}: {target_url}")
+    page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
     page.wait_for_timeout(2000)
-    return True
+    count = wait_for_page_ready(page, page_number, max_wait_ms=25000)
+    return count > 0
 
 
 def save_csv(all_data, output_path):
@@ -315,9 +277,6 @@ def run_scraper():
             print(f"\n========== PAGE {current_page}/{max_pages} ==========")
             wait_for_page_ready(page, current_page)
             scroll_and_scrape_page(page, current_page, scrape_date, seen_keys, all_data)
-
-            page.evaluate("() => window.scrollTo(0, 0)")
-            page.wait_for_timeout(500)
 
             if current_page < max_pages:
                 if not navigate_to_page(page, current_page + 1):
